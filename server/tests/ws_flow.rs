@@ -111,19 +111,23 @@ fn assert_first_is_ready(msg: &WsServerMsg) {
     );
 }
 
+/// One test here cuts the pub/sub connections every gateway shares.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn ws_round_trip() {
+    let _serial = SERIAL.lock().await;
     let h = setup().await;
 
     // Two accounts; alice owns a guild, bob joins it so both can read the
     // shared text + voice channels.
     let invite = mint_invite(&h.state).await;
     let (alice_token, alice_id) =
-        register(&h.base_url, &unique_name("ws_a"), "pw12345", &invite).await;
+        register(&h.base_url, &unique_name("ws_a"), "pw123456", &invite).await;
     let (bob_token, bob_id) = register(
         &h.base_url,
         &unique_name("ws_b"),
-        "pw12345",
+        "pw123456",
         &mint_invite(&h.state).await,
     )
     .await;
@@ -322,4 +326,23 @@ async fn ws_round_trip() {
         }
         other => panic!("expected Presence{{alice, false}} after disconnect, got {other:?}"),
     }
+}
+
+/// Losing the Redis subscription means events may have been missed, so
+/// connections start over; new ones open as soon as it is back.
+#[tokio::test]
+async fn a_lost_subscription_closes_connections() {
+    let _serial = SERIAL.lock().await;
+    let h = setup().await;
+    let a = common::account(&h.state, "gap").await;
+    let mut ws = common::Gateway::open(&h, &a.token).await;
+    let _: i64 = redis::cmd("CLIENT")
+        .arg("KILL")
+        .arg("TYPE")
+        .arg("pubsub")
+        .query_async(&mut h.state.redis.clone())
+        .await
+        .expect("kill");
+    assert_eq!(ws.closed().await, Some(1013));
+    common::Gateway::open(&h, &a.token).await;
 }

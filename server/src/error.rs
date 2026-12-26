@@ -42,6 +42,9 @@ impl ApiError {
     pub fn conflict(code: ErrorCode, msg: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, code, msg)
     }
+    pub fn rate_limited(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited, msg)
+    }
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal, msg)
     }
@@ -68,6 +71,13 @@ impl IntoResponse for ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
+        // SQLSTATE character_not_in_repertoire: Postgres text cannot hold
+        // NUL, the one character JSON can carry and a column cannot.
+        if let sqlx::Error::Database(db) = &e
+            && db.code().as_deref() == Some("22021")
+        {
+            return ApiError::invalid("text must not contain NUL characters");
+        }
         tracing::error!("db error: {e:#}");
         ApiError::internal("database error")
     }

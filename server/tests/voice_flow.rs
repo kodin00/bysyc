@@ -28,7 +28,7 @@ use bysyc_common::PROTOCOL_VERSION;
 use bysyc_common::protocol::{CallSignalKind, WsServerBody, WsServerMsg, decode_ws_server_msg};
 use bysyc_server::error::ApiResult;
 use bysyc_server::voice::{MAX_PARTICIPANTS, join, leave, relay_signal};
-use common::{mint_admin, setup};
+use common::{account, guild, mint_admin, setup};
 use futures_util::StreamExt;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -206,41 +206,50 @@ async fn voice_flow_against_testcontainers() {
 
     // -- text channel is not joinable
     assert_eq!(
-        err_code(join(&h.state, text_id, a).await, "text join must fail"),
+        err_code(
+            join(&h.state, text_id, a, "test").await,
+            "text join must fail"
+        ),
         bysyc_common::protocol::ErrorCode::InvalidRequest,
     );
 
     // -- unknown channel
     assert_eq!(
-        err_code(join(&h.state, 987_654_321, a).await, "unknown channel"),
+        err_code(
+            join(&h.state, 987_654_321, a, "test").await,
+            "unknown channel"
+        ),
         bysyc_common::protocol::ErrorCode::NotFound,
     );
 
     // -- A joins, sees themselves; observer receives the published roster.
-    let ps = ok(join(&h.state, voice_id, a).await, "a joins");
+    let ps = ok(join(&h.state, voice_id, a, "test").await, "a joins");
     assert_participants(&ps, &[a], "a joins return value");
     expect_voice_state(&mut observer, voice_id, &[a]).await;
 
     // -- idempotent re-join: still one row, still publishes.
-    let ps = ok(join(&h.state, voice_id, a).await, "a re-joins");
+    let ps = ok(join(&h.state, voice_id, a, "test").await, "a re-joins");
     assert_participants(&ps, &[a], "a re-joins return value");
     expect_voice_state(&mut observer, voice_id, &[a]).await;
 
     // -- B joins; snapshot has both, join order.
-    let ps = ok(join(&h.state, voice_id, b).await, "b joins");
+    let ps = ok(join(&h.state, voice_id, b, "test").await, "b joins");
     assert_participants(&ps, &[a, b], "b joins return value");
     expect_voice_state(&mut observer, voice_id, &[a, b]).await;
 
     // -- fill to the cap (6), observer sees each snapshot grow.
     for i in 2..6 {
-        ok(join(&h.state, voice_id, ids[i]).await, "filler joins");
+        ok(
+            join(&h.state, voice_id, ids[i], "test").await,
+            "filler joins",
+        );
         expect_voice_state(&mut observer, voice_id, &ids[..=i]).await;
     }
     assert_eq!(MAX_PARTICIPANTS, 6, "fixture assumes a 6-participant cap");
 
     // -- G (the 7th) is rejected with VoiceChannelFull.
     assert_eq!(
-        err_code(join(&h.state, voice_id, g).await, "must be full"),
+        err_code(join(&h.state, voice_id, g, "test").await, "must be full"),
         bysyc_common::protocol::ErrorCode::VoiceChannelFull,
     );
 
@@ -269,7 +278,7 @@ async fn voice_flow_against_testcontainers() {
 
     // -- G can now join (slot freed).
     ok(
-        join(&h.state, voice_id, g).await,
+        join(&h.state, voice_id, g, "test").await,
         "g joins after slot freed",
     );
     expect_voice_state(
@@ -339,5 +348,32 @@ async fn voice_flow_against_testcontainers() {
                 // reading until the empty one arrives.
             }
         }
+    }
+}
+
+/// The cap holds when everyone joins in the same instant.
+#[tokio::test]
+async fn concurrent_joins_never_exceed_the_cap() {
+    let h = setup().await;
+    let mut ids = Vec::new();
+    for _ in 0..12 {
+        ids.push(account(&h.state, "cap").await.id);
+    }
+    for _ in 0..5 {
+        let g = guild(&h.state, &ids).await;
+        let mut joins = tokio::task::JoinSet::new();
+        for id in ids.clone() {
+            let state = h.state.clone();
+            joins.spawn(async move { join(&state, g.voice, id, "test").await.is_ok() });
+        }
+        let joined = joins.join_all().await.into_iter().filter(|ok| *ok).count();
+        assert_eq!(joined as i64, MAX_PARTICIPANTS);
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM voice_participants WHERE channel_id = $1")
+                .bind(g.voice)
+                .fetch_one(&h.state.pg)
+                .await
+                .expect("count");
+        assert_eq!(rows, MAX_PARTICIPANTS);
     }
 }

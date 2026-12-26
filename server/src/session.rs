@@ -5,22 +5,29 @@
 //! through the session store below. Every authenticated handler in the crate
 //! takes `Authed` as an extractor argument.
 //!
-//! Session format: token = 32 random bytes, hex-encoded (64 chars); Redis key
-//! `sess:{token}` holds the account_id, TTL 30 days, sliding — every
-//! successful [`validate`] refreshes the TTL back to 30 days.
+//! Session format: token = 32 random bytes, hex-encoded (64 chars). Redis
+//! only ever sees its SHA-256, the *session id* ([`session_id`]): key
+//! `sess:{session id}` holds the account_id, TTL 30 days, sliding — every
+//! successful [`validate`] refreshes the TTL back to 30 days. The token is
+//! uniformly random, so a plain unsalted hash is enough.
 //!
 //! One session per account: the per-account pointer `sessacct:{account_id}`
-//! holds the account's current token. [`create`] swaps in the new token and
-//! deletes the session of the one it replaced, so a second login on the same
-//! account invalidates the first. This is a one-device model (see ADR-0007).
+//! holds the account's current session id. [`create`] swaps in the new one
+//! and deletes the session it replaced, so a second login on the same account
+//! invalidates the first. This is a one-device model (see ADR-0007).
+//!
+//! Ending a session also publishes [`Control::SessionEnded`], which closes
+//! the gateway connections opened with it.
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 
 use bysyc_common::protocol::AccountInfo;
+use sha2::{Digest, Sha256};
 
 use crate::db::AppState;
 use crate::error::ApiError;
+use crate::events::{Control, control_publish};
 
 /// Session lifetime: 30 days, in seconds.
 const SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
@@ -40,14 +47,40 @@ impl FromRequestParts<AppState> for Authed {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = bearer_token(parts.headers.get(axum::http::header::AUTHORIZATION))?;
-        let account_id = validate(&state.redis, &token).await?;
-        Ok(Authed(account_id))
+        let session = Session::from_request_parts(parts, state).await?;
+        Ok(Authed(session.account_id))
     }
 }
 
+/// The caller's session, for the handlers that act on the session itself.
+/// Everything else takes [`Authed`].
+pub struct Session {
+    pub account_id: i64,
+    /// The stored session id (see [`session_id`]).
+    pub id: String,
+}
+
+impl FromRequestParts<AppState> for Session {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = bearer_token(parts.headers.get(axum::http::header::AUTHORIZATION))?;
+        let id = session_id(&token);
+        let account_id = validate_id(&state.redis, &id).await?;
+        Ok(Session { account_id, id })
+    }
+}
+
+/// What the server stores for a token: its SHA-256, hex-encoded.
+pub fn session_id(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
 /// Pull the raw token out of an `Authorization` header value.
-fn bearer_token(value: Option<&axum::http::HeaderValue>) -> Result<String, ApiError> {
+pub(crate) fn bearer_token(value: Option<&axum::http::HeaderValue>) -> Result<String, ApiError> {
     let raw = value
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| ApiError::unauthorized("missing Authorization header"))?;
@@ -69,9 +102,9 @@ fn bearer_token(value: Option<&axum::http::HeaderValue>) -> Result<String, ApiEr
 /// a refresh is missed.
 ///
 /// One session per account: `sessacct:{account_id}` is repointed at the new
-/// token and the session it pointed to before is deleted. A second login on
+/// session and the one it pointed to before is deleted. A second login on
 /// the same account thus invalidates the first session — its token returns
-/// 401 on [`validate`].
+/// 401 on [`validate`] and its gateway connection is closed.
 pub async fn create(
     redis: &redis::aio::ConnectionManager,
     account_id: i64,
@@ -81,22 +114,23 @@ pub async fn create(
     // 64-byte String in one shot; the old `format!("{b:02x}")` allocated a
     // String per byte before collecting.
     let token = hex::encode(rand::random::<[u8; 32]>());
+    let id = session_id(&token);
     let info_json = serde_json::to_string(account_info)
         .map_err(|e| ApiError::internal(format!("account info serialize failed: {e}")))?;
 
     // One transaction, so concurrent logins serialize: SET .. GET swaps the
-    // pointer and returns the token it replaced, and that token's session was
+    // pointer and returns the session it replaced, and that session was
     // necessarily written before the swap — so deleting it below always finds
     // it, and exactly one login survives.
     //
-    // The pointer has no TTL on purpose. `validate` slides `sess:{token}` but
+    // The pointer has no TTL on purpose. `validate` slides `sess:{id}` but
     // not the pointer, so an expiring pointer would vanish after 30 days under
     // a session still in use, and the next login would leave both live.
     let mut conn = redis.clone();
     let (prior,): (Option<String>,) = redis::Pipeline::new()
         .atomic()
         .cmd("SET")
-        .arg(format!("sess:{token}"))
+        .arg(format!("sess:{id}"))
         .arg(account_id.to_string())
         .arg("EX")
         .arg(SESSION_TTL_SECS)
@@ -109,12 +143,12 @@ pub async fn create(
         .ignore()
         .cmd("SET")
         .arg(format!("sessacct:{account_id}"))
-        .arg(&token)
+        .arg(&id)
         .arg("GET")
         .query_async(&mut conn)
         .await?;
     if let Some(prior) = prior {
-        delete(redis, &prior).await?;
+        delete(redis, account_id, &prior).await?;
     }
     Ok(token)
 }
@@ -171,7 +205,12 @@ pub async fn cache_account_info(
 ///
 /// Returns `unauthorized` when the token is unknown or expired.
 pub async fn validate(redis: &redis::aio::ConnectionManager, token: &str) -> Result<i64, ApiError> {
-    let key = format!("sess:{token}");
+    validate_id(redis, &session_id(token)).await
+}
+
+/// [`validate`] for a caller that holds the session id rather than the token.
+pub async fn validate_id(redis: &redis::aio::ConnectionManager, id: &str) -> Result<i64, ApiError> {
+    let key = format!("sess:{id}");
     let mut conn = redis.clone();
     // GETEX fetches and slides the TTL in one round trip; a missing key
     // yields None without creating anything.
@@ -190,11 +229,25 @@ pub async fn validate(redis: &redis::aio::ConnectionManager, token: &str) -> Res
     Ok(account_id)
 }
 
-/// Delete a session (logout). Idempotent: deleting an unknown token is fine.
-pub async fn delete(redis: &redis::aio::ConnectionManager, token: &str) -> Result<(), ApiError> {
+/// End a session (logout, or replaced by a newer sign-in) and tell the
+/// gateway to close its connections. Idempotent: an unknown id is fine.
+pub async fn delete(
+    redis: &redis::aio::ConnectionManager,
+    account_id: i64,
+    id: &str,
+) -> Result<(), ApiError> {
+    let ended = Control::SessionEnded {
+        session: id.to_owned(),
+    };
+    let (topic, payload) = control_publish(account_id, &ended);
     let mut conn = redis.clone();
-    redis::cmd("DEL")
-        .arg(format!("sess:{token}"))
+    redis::Pipeline::new()
+        .atomic()
+        .cmd("DEL")
+        .arg(format!("sess:{id}"))
+        .ignore()
+        .publish(topic, payload)
+        .ignore()
         .query_async::<()>(&mut conn)
         .await?;
     Ok(())

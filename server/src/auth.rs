@@ -5,7 +5,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -15,75 +15,87 @@ use bysyc_common::protocol::{
     AccountInfo, ErrorCode, LoginRequest, RegisterRequest, TokenResponse,
 };
 
-use crate::db::AppState;
+use crate::db::{self, AppState};
 use crate::error::{ApiError, ApiResult};
 use crate::passwd;
-use crate::rate_limit::RateLimiter;
-use crate::session::{self, Authed};
+use crate::rate_limit::AuthLimits;
+use crate::session::{self, Authed, Session};
 
-pub fn router(rate_limiter: Arc<RateLimiter>) -> Router<AppState> {
-    // rate_layer only covers routes added before it (register/login);
+/// Body cap on register and login: bounds what gets parsed and hashed for a
+/// caller nobody has authenticated yet.
+const MAX_AUTH_BODY_BYTES: usize = 16 * 1024;
+/// Password length accepted at registration. Sign-in has no minimum, so
+/// Accounts that predate it keep working.
+const PASSWORD_CHARS: std::ops::RangeInclusive<usize> = 8..=1024;
+
+pub fn router(limits: Arc<AuthLimits>) -> Router<AppState> {
+    passwd::warm_up();
+    // The layers only cover routes added before them (register/login);
     // logout and me are appended afterwards and stay unthrottled.
     Router::new()
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
-        .route_layer(from_fn_with_state(rate_limiter, rate_limit_middleware))
+        .route_layer(DefaultBodyLimit::max(MAX_AUTH_BODY_BYTES))
+        .route_layer(from_fn_with_state(limits, rate_limit_middleware))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
         .route("/auth/invites", post(create_invite))
 }
 
-/// Per-IP throttle on the login/register routes. `X-Forwarded-For` is only
-/// honored when `TRUSTED_PROXY_HOPS` is set to the number of trusted reverse
-/// proxies in front of this server (see `client_ip`); otherwise the direct
-/// peer (ConnectInfo) is the rate-limit key. No IP at all means allow, so
-/// local dev without connect-info serving isn't broken.
-async fn rate_limit_middleware(
-    State(rl): State<Arc<RateLimiter>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if let Some(ip) = client_ip(&req)
-        && !rl.check(ip)
-    {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
-    }
-    next.run(req).await
+/// Who is calling an unauthenticated route, as established by
+/// [`rate_limit_middleware`].
+#[derive(Clone)]
+struct Caller {
+    limits: Arc<AuthLimits>,
+    ip: Option<IpAddr>,
 }
 
-fn client_ip(req: &Request) -> Option<IpAddr> {
-    let connect_info = req
+/// Per-address throttle on the login/register routes. No address at all means
+/// allow, so serving without connect-info in local dev isn't broken.
+async fn rate_limit_middleware(
+    State(limits): State<Arc<AuthLimits>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
+    let ip = client_ip(req.headers(), peer, limits.trusted_proxy_hops);
+    if ip.is_some_and(|ip| !limits.allow_address(ip)) {
+        return too_many_attempts().into_response();
+    }
+    req.extensions_mut().insert(Caller { limits, ip });
+    next.run(req).await
+}
 
-    // Only honor X-Forwarded-For when an operator has opted in via
-    // TRUSTED_PROXY_HOPS (the count of trusted reverse proxies in front of
-    // this server). Without that gate any client could forge the header and
-    // reset its rate-limit key. Unset/empty/0 → trust the direct peer only.
-    let hops = std::env::var("TRUSTED_PROXY_HOPS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0);
-    let Some(hops) = hops else {
-        return connect_info;
-    };
+fn too_many_attempts() -> ApiError {
+    ApiError::rate_limited("too many attempts, try again in a minute")
+}
 
-    // XFF lists the original client first, then each proxy appends to the
-    // right. With N trusted proxies the rightmost N entries are those
-    // proxies; the entry just left of them, index len-1-N, is the real
-    // client. A header missing or too short to peel off N proxies falls
-    // back to ConnectInfo, then None.
-    let client = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            let entries: Vec<&str> = s.split(',').map(|e| e.trim()).collect();
-            let idx = entries.len().checked_sub(1)?.checked_sub(hops)?;
-            entries.get(idx).and_then(|e| e.parse::<IpAddr>().ok())
-        });
-    client.or(connect_info)
+/// The client's address. `hops` is the number of trusted reverse proxies in
+/// front of this server; each appends the address it was called from to
+/// `X-Forwarded-For`, so the client is the `hops`-th entry from the right (1 =
+/// one proxy, the last entry). Everything further left came with the request
+/// and is not evidence of anything. Without proxies the header is ignored.
+///
+/// Repeated header lines are one list, in order. A list too short for `hops`,
+/// or an entry that is no address, falls back to the direct peer.
+fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>, hops: usize) -> Option<IpAddr> {
+    if hops == 0 {
+        return peer;
+    }
+    let entries: Vec<&[u8]> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .flat_map(|line| line.as_bytes().split(|&b| b == b','))
+        .collect();
+    entries
+        .len()
+        .checked_sub(hops)
+        .and_then(|idx| std::str::from_utf8(entries[idx]).ok())
+        .and_then(|entry| entry.trim().parse().ok())
+        .or(peer)
 }
 
 /// (id, username, identity_key, created_at_ms, is_admin)
@@ -117,14 +129,25 @@ async fn register(
         ));
     }
 
+    if !PASSWORD_CHARS.contains(&req.password.chars().count()) {
+        return Err(ApiError::invalid(format!(
+            "password must be {}-{} characters",
+            PASSWORD_CHARS.start(),
+            PASSWORD_CHARS.end()
+        )));
+    }
+    crate::keys::check_key(&req.identity_key)?;
+
     // Hash before opening the transaction: argon2 is slow and must not hold
-    // the invite/username locks below. It's also CPU-bound (~19 MiB, tens of
-    // ms), so it runs on the blocking pool instead of an async worker.
-    let password_hash = tokio::task::spawn_blocking(move || passwd::hash_password(&req.password))
-        .await
-        .map_err(|_| ApiError::internal("password hash worker panicked"))?;
+    // the locks below.
+    let password_hash = passwd::hash(req.password).await?;
 
     let mut tx = state.pg.begin().await?;
+
+    // One registration at a time, so the username check and the "am I the
+    // first account" count below are authoritative whichever invite codes are
+    // in play; released automatically at commit/rollback.
+    sqlx::query(db::REGISTRATION_LOCK).execute(&mut *tx).await?;
 
     // Lock the invite row so concurrent redemptions of the same code
     // serialize, and validate it exists and is unused.
@@ -149,13 +172,6 @@ async fn register(
         Some((None,)) => {}
     }
 
-    // Serialize same-username registrations so the existence check below is
-    // authoritative; released automatically at commit/rollback.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(&req.username)
-        .execute(&mut *tx)
-        .await?;
-
     let taken: Option<i64> = sqlx::query_scalar("SELECT id FROM accounts WHERE username = $1")
         .bind(&req.username)
         .fetch_optional(&mut *tx)
@@ -168,9 +184,8 @@ async fn register(
     }
 
     // First account to register becomes the Instance's single admin. The
-    // invite FOR UPDATE lock above serializes redemptions of the one
-    // first-registration token bootstrap minted, so on a fresh DB exactly one
-    // registration observes count == 0.
+    // registration lock above lets exactly one registration observe
+    // count == 0.
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
         .fetch_one(&mut *tx)
         .await?;
@@ -213,9 +228,19 @@ async fn register(
 
 async fn login(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Json<TokenResponse>> {
-    // Unknown user and wrong password are indistinguishable on the wire.
+    // Unknown user and wrong password are indistinguishable: same answer,
+    // same work, same per-username budget. No account has a name outside the
+    // registration rules, so those need none of it.
+    let invalid = || ApiError::unauthorized("invalid credentials");
+    if !valid_username(&req.username) {
+        return Err(invalid());
+    }
+    if !caller.limits.allow_login(&req.username, caller.ip) {
+        return Err(too_many_attempts());
+    }
     let row: Option<(i64, String, String, Option<String>, i64, bool)> = sqlx::query_as(
         "SELECT id, username, password_hash, identity_key, \
                 (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, is_admin \
@@ -224,19 +249,17 @@ async fn login(
     .bind(&req.username)
     .fetch_optional(&state.pg)
     .await?;
-    let Some((id, username, password_hash, identity_key, created_at_ms, is_admin)) = row else {
-        tracing::info!(username = %req.username, "login failed: unknown account");
-        return Err(ApiError::unauthorized("invalid credentials"));
+    let stored_hash = row.as_ref().map(|r| r.2.clone());
+    let verified = passwd::verify(req.password, stored_hash).await?;
+    let Some((id, username, _, identity_key, created_at_ms, is_admin)) = row else {
+        tracing::info!("login failed: unknown account");
+        return Err(invalid());
     };
-    // Same blocking-pool treatment as register: argon2 is CPU-bound.
-    let verified =
-        tokio::task::spawn_blocking(move || passwd::verify_password(&req.password, &password_hash))
-            .await
-            .map_err(|_| ApiError::internal("password verify worker panicked"))?;
     if !verified {
         tracing::info!(account_id = id, "login failed: wrong password");
-        return Err(ApiError::unauthorized("invalid credentials"));
+        return Err(invalid());
     }
+    caller.limits.login_succeeded(&username, caller.ip);
 
     tracing::info!(account_id = id, "login ok");
     let info = AccountInfo {
@@ -253,19 +276,9 @@ async fn login(
     }))
 }
 
-async fn logout(
-    State(state): State<AppState>,
-    Authed(me): Authed,
-    headers: HeaderMap,
-) -> ApiResult<StatusCode> {
-    // Authed already validated the token; re-read it to delete the session.
-    let raw = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| ApiError::unauthorized("expected 'Authorization: Bearer <token>'"))?;
-    session::delete(&state.redis, raw).await?;
-    tracing::info!(account_id = me, "logout");
+async fn logout(State(state): State<AppState>, session: Session) -> ApiResult<StatusCode> {
+    session::delete(&state.redis, session.account_id, &session.id).await?;
+    tracing::info!(account_id = session.account_id, "logout");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -326,4 +339,49 @@ async fn create_invite(
         .execute(&state.pg)
         .await?;
     Ok(Json(serde_json::json!({ "code": code })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(lines: &[&[u8]]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for line in lines {
+            map.append(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_bytes(line).expect("header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn client_is_the_nth_forwarded_entry_from_the_right() {
+        let peer: IpAddr = "127.0.0.1".parse().expect("ip");
+        let resolve = |lines: &[&[u8]], hops| {
+            client_ip(&headers(lines), Some(peer), hops)
+                .expect("ip")
+                .to_string()
+        };
+
+        // No trusted proxy: the header is just a claim.
+        assert_eq!(resolve(&[b"203.0.113.9"], 0), "127.0.0.1");
+        // One proxy: the entry it appended, not what the client sent along.
+        assert_eq!(resolve(&[b"203.0.113.9"], 1), "203.0.113.9");
+        assert_eq!(resolve(&[b"1.1.1.1, 203.0.113.9"], 1), "203.0.113.9");
+        // Two proxies: the outer one's entry.
+        let two = b"1.1.1.1, 203.0.113.9 , 10.0.0.2";
+        assert_eq!(resolve(&[two], 2), "203.0.113.9");
+        assert_eq!(resolve(&[b"2001:db8::7, 10.0.0.2"], 2), "2001:db8::7");
+        // Repeated header lines form one list; undecodable client bytes on
+        // the same line don't hide the proxy's entry.
+        assert_eq!(resolve(&[b"1.1.1.1", b"203.0.113.9"], 1), "203.0.113.9");
+        assert_eq!(resolve(&[b"\xff\xfe, 203.0.113.9"], 1), "203.0.113.9");
+        // Too short, absent or unparsable: the direct peer.
+        assert_eq!(resolve(&[b"203.0.113.9"], 2), "127.0.0.1");
+        assert_eq!(resolve(&[], 1), "127.0.0.1");
+        assert_eq!(resolve(&[b"unknown"], 1), "127.0.0.1");
+        assert_eq!(resolve(&[b"203.0.113.9"], usize::MAX), "127.0.0.1");
+    }
 }

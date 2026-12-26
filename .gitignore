@@ -2,3 +2,6 @@
 .env
 .DS_Store
 deploy/seaweedfs/s3.json
+# docs/deployment.md writes backups here; they hold every secret.
+/backup/
+__pycache__/

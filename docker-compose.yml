@@ -1,19 +1,32 @@
 # bysyc — one self-hosted Instance.
-# Copy .env.example to .env and set the passwords before `docker compose up`.
+# Run deploy/init-env.sh to generate .env, then `docker compose up -d --build`.
+# docker-compose.dev.yml adds the loopback ports host-side development needs.
+
+# Applied to every service: nothing here needs a writable image, extra
+# capabilities or setuid binaries. Writable paths are listed per service.
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
 services:
   postgres:
-    image: postgres:17-alpine
+    <<: *hardening
+    image: postgres:17.12-alpine3.25
+    # The volume belongs to this user already; starting as it means the
+    # entrypoint needs no root to chown and drop privileges.
+    user: postgres
     environment:
       POSTGRES_USER: bysyc
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run deploy/init-env.sh}
       POSTGRES_DB: bysyc
     volumes:
       - pgdata:/var/lib/postgresql/data
-    # Host port is 15432, not 5432, to stay out of the way of any local
-    # postgres install. Loopback-only: never exposed on a public interface.
-    ports:
-      - "127.0.0.1:15432:5432"
-    restart: unless-stopped
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql:uid=70,gid=70,mode=0775
+    networks: [db]
     deploy:
       resources:
         limits:
@@ -25,98 +38,179 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
-    ports:
-      - "127.0.0.1:16379:6379"
-    restart: unless-stopped
+    <<: *hardening
+    image: redis:7.4.12-alpine
+    user: redis
+    # The password goes in over stdin, so it never shows up in a process list.
+    # Session tokens live here; the image's /data volume keeps the snapshots.
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        exec docker-entrypoint.sh redis-server - <<EOF
+        requirepass $$REDISCLI_AUTH
+        EOF
+    environment:
+      # Also what redis-cli authenticates with (healthcheck, manual use).
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?run deploy/init-env.sh}
+    networks: [cache]
     deploy:
       resources:
         limits:
           memory: 128m
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10
 
   seaweedfs:
+    <<: *hardening
     image: chrislusf/seaweedfs:3.80
     # Single-process mode: master + volume + filer + S3 gateway in one container.
-    # Clients never talk to it directly — only bysyc-server does, via the S3 API.
-    # s3.json (generated from .env — see deploy/seaweedfs/) enforces SigV4
-    # auth on the gateway; regenerate it whenever S3_* keys change.
-    command: >
-      server -dir=/data -master.volumeSizeLimitMB=1024
-      -s3 -s3.port=8333 -ip=seaweedfs
-      -s3.config=/etc/seaweedfs/s3.json
+    # The identity file is generated from .env on every start and names one
+    # identity, bysyc: every S3 request has to be signed with its key, and there
+    # is no anonymous access.
+    # weed runs directly because the image's own entrypoint preallocates every
+    # volume file, 14 GB before the first attachment.
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        umask 077
+        cat >/tmp/s3.json <<EOF
+        {"identities": [{
+          "name": "bysyc",
+          "credentials": [{"accessKey": "$$S3_ACCESS_KEY", "secretKey": "$$S3_SECRET_KEY"}],
+          "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+        }]}
+        EOF
+        exec weed -logtostderr=true server -dir=/data \
+          -volume.max=0 -master.volumeSizeLimitMB=1024 \
+          -s3 -s3.port=8333 -ip=seaweedfs -s3.config=/tmp/s3.json
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?run deploy/init-env.sh}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?run deploy/init-env.sh}
+    # Clients upload and download attachments here with presigned URLs, through
+    # the reverse proxy (deploy/Caddyfile).
     ports:
-      - "127.0.0.1:8333:8333"
+      - "127.0.0.1:${S3_PORT:-8333}:8333"
     volumes:
       - seaweed:/data
-      - ./deploy/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
-    restart: unless-stopped
+    tmpfs:
+      - /tmp
+    networks: [edge]
     deploy:
       resources:
         limits:
           memory: 512m
-    # Probe the master HTTP port (9333, always listening inside the container
-    # in `server` mode) not the S3 gateway port: /cluster/status is a master
-    # endpoint and returns 200 once the single-node raft elects a leader.
-    # The S3 gateway (8333) only got its own /healthz in a post-3.80 build.
+    # The gateway starts last, once the master has elected itself leader and the
+    # filer is up; that takes about 30 s on a fresh volume.
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- localhost:9333/cluster/status || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8333/status"]
       interval: 5s
       timeout: 3s
       retries: 10
-      start_period: 5s
+      start_period: 90s
 
   coturn:
-    image: coturn/coturn:alpine
-    # Relay for peers behind hard NATs. Forwarded packets stay E2EE —
-    # TURN never holds keys. --external-ip defaults to loopback for dev;
-    # set COTURN_EXTERNAL_IP to the VPS public IP in .env for production.
-    command: >
-      -n --realm=bysyc --fingerprint --lt-cred-mech
-      --user=bysyc:${TURN_PASSWORD:?set in .env}
-      --min-port=49160 --max-port=49200
-      --external-ip=${COTURN_EXTERNAL_IP:-127.0.0.1}
-      --listening-ip=0.0.0.0
+    <<: *hardening
+    image: coturn/coturn:4.19.2-r0-alpine
+    # The binary carries this file capability and cannot be executed without it.
+    cap_add: [NET_BIND_SERVICE]
+    # Relay for peers behind hard NATs. Forwarded packets stay E2EE — TURN never
+    # holds keys. TURN_SECRET signs the per-account credentials bysyc-server
+    # hands out; clients never see it.
+    #
+    # A relay forwards packets wherever its users ask, so it is confined twice:
+    # its own network, and denied-peer-ip for every non-public range. The one
+    # exception is the relay itself: clients that both need TURN talk
+    # relay-to-relay. The PUBLIC/PRIVATE form of external-ip covers that, as
+    # coturn maps the public address back to the container's and allows it.
+    #
+    # The CLI and DTLS are off by default in this version.
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        umask 077
+        cat >/tmp/turnserver.conf <<EOF
+        realm=bysyc
+        fingerprint
+        use-auth-secret
+        static-auth-secret=$$TURN_SECRET
+        external-ip=$${EXTERNAL_IP%%/*}/$$(hostname -i)
+        listening-ip=0.0.0.0
+        min-port=$$MIN_PORT
+        max-port=$$MAX_PORT
+        user-quota=8
+        no-tls
+        no-tcp-relay
+        no-multicast-peers
+        denied-peer-ip=0.0.0.0-0.255.255.255
+        denied-peer-ip=10.0.0.0-10.255.255.255
+        denied-peer-ip=100.64.0.0-100.127.255.255
+        denied-peer-ip=127.0.0.0-127.255.255.255
+        denied-peer-ip=169.254.0.0-169.254.255.255
+        denied-peer-ip=172.16.0.0-172.31.255.255
+        denied-peer-ip=192.0.0.0-192.0.0.255
+        denied-peer-ip=192.168.0.0-192.168.255.255
+        denied-peer-ip=198.18.0.0-198.19.255.255
+        denied-peer-ip=240.0.0.0-255.255.255.255
+        denied-peer-ip=::1
+        denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff
+        denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+        denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+        denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+        EOF
+        exec turnserver -c /tmp/turnserver.conf --log-file=stdout
+    environment:
+      TURN_SECRET: ${TURN_SECRET:?run deploy/init-env.sh}
+      # Loopback for local dev; the host's public IP in production.
+      EXTERNAL_IP: ${COTURN_EXTERNAL_IP:-127.0.0.1}
+      MIN_PORT: ${TURN_MIN_PORT:-49160}
+      MAX_PORT: ${TURN_MAX_PORT:-49200}
     ports:
-      - "3478:3478/udp"
-      - "3478:3478/tcp"
-      - "49160-49200:49160-49200/udp"
-    restart: unless-stopped
+      - "${TURN_PORT:-3478}:3478/udp"
+      - "${TURN_PORT:-3478}:3478/tcp"
+      - "${TURN_MIN_PORT:-49160}-${TURN_MAX_PORT:-49200}:${TURN_MIN_PORT:-49160}-${TURN_MAX_PORT:-49200}/udp"
+    tmpfs:
+      - /tmp
+    networks: [turn]
     deploy:
       resources:
         limits:
           memory: 256m
-    # coturn:alpine ships busybox nc (which supports -z). TCP-connect probe
-    # on the TURN listener: the relay accepts TCP on 3478 alongside UDP.
     healthcheck:
-      test: ["CMD-SHELL", "nc -z -w2 localhost 3478 || exit 1"]
+      test: ["CMD-SHELL", "nc -z -w2 127.0.0.1 3478"]
       interval: 30s
       timeout: 3s
       retries: 3
       start_period: 5s
 
   server:
+    <<: *hardening
     build:
       context: .
       dockerfile: server/Dockerfile
-    # Default: bind only to loopback so plain HTTP isn't reachable on a public
-    # interface. To serve plain HTTP with no TLS proxy in front, bind
-    # "0.0.0.0:8080:8080" instead — but put a TLS-terminating reverse proxy
-    # (Caddy, nginx) in front for anything reachable from the internet.
+    # Loopback only: the server speaks plain HTTP, so anything reachable from
+    # the internet goes through the TLS-terminating proxy (deploy/Caddyfile).
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080"
     environment:
       DATABASE_URL: postgres://bysyc:${POSTGRES_PASSWORD}@postgres/bysyc
-      REDIS_URL: redis://redis/1
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis/1
       S3_ENDPOINT: http://seaweedfs:8333
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set in .env}
-      S3_SECRET_KEY: ${S3_SECRET_KEY:?set in .env}
+      # Default: the loopback port above, for a client on this machine.
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:${S3_PORT:-8333}}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_BUCKET: ${S3_BUCKET:-bysyc}
       TURN_ADDR: ${TURN_ADDR:-localhost:3478}
-      TURN_PASSWORD: ${TURN_PASSWORD:?set in .env}
+      TURN_SECRET: ${TURN_SECRET}
+      ATTACHMENT_MAX_MB: ${ATTACHMENT_MAX_MB:-50}
+      AUTH_RATE_PER_MIN: ${AUTH_RATE_PER_MIN:-5}
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-16}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
+      WS_EVENT_WORKERS: ${WS_EVENT_WORKERS:-4}
+      RUST_LOG: ${RUST_LOG:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -124,20 +218,26 @@ services:
         condition: service_healthy
       seaweedfs:
         condition: service_healthy
-    restart: unless-stopped
+    networks: [db, cache, edge]
     deploy:
       resources:
         limits:
           memory: 384m
-    # wget is installed in the runtime image (server/Dockerfile); the
-    # Dockerfile also declares a HEALTHCHECK so the probe works without
-    # compose too. /healthz returns "ok" once the router is up.
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- localhost:8080/healthz || exit 1"]
-      interval: 30s
-      timeout: 3s
-      retries: 3
-      start_period: 15s
+    # The probe itself is the image's HEALTHCHECK (server/Dockerfile).
+
+# Each service reaches only what it needs. `internal` networks have no route
+# out and publish no ports.
+networks:
+  # server ↔ postgres
+  db:
+    internal: true
+  # server ↔ redis
+  cache:
+    internal: true
+  # server ↔ seaweedfs, plus their loopback ports
+  edge:
+  # coturn alone
+  turn:
 
 volumes:
   pgdata:

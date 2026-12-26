@@ -22,9 +22,9 @@ use bysyc_client::state::{accept_identity, guard};
 use bysyc_client::store::Locked;
 use bysyc_common::protocol::{
     AccountBrief, ChannelKind, CreateGuildInviteRequest, CreateGuildRequest, FriendList, GuildInfo,
-    JoinGuildRequest, OpenDmRequest, WsServerBody,
+    JoinGuildRequest, OpenDmRequest,
 };
-use bysyc_server::{Config, boot, router, ws};
+use bysyc_server::{AuthLimits, Config, boot, router_with, ws};
 use eframe::egui::Context as EguiContext;
 use rand::distr::{Alphanumeric, SampleString};
 use testcontainers::{ImageExt, runners::AsyncRunner};
@@ -75,18 +75,19 @@ impl Instance {
             database_url: format!("postgres://postgres:postgres@{pg_host}:{pg_port}/postgres"),
             redis_url: redis_url.clone(),
             s3_endpoint: "http://127.0.0.1:8333".into(),
+            s3_public_endpoint: "http://127.0.0.1:8333".into(),
             s3_access_key: "bysyc".into(),
             s3_secret_key: "bysyc".into(),
             s3_bucket: "bysyc".into(),
             turn_addr: "localhost:3478".into(),
-            turn_user: "bysyc".into(),
-            turn_password: "bysyc".into(),
+            turn_secret: "bysyc".into(),
             attachment_max_bytes: 50 * 1024 * 1024,
             db_max_connections: 4,
         };
         let state = boot(&config).await.expect("boot in-process server");
         ws::start_event_bus(&redis_url, 2);
-        let app = router(state.clone());
+        // All accounts sign in from one address here.
+        let app = router_with(state.clone(), AuthLimits::new(1000, 0));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -510,16 +511,6 @@ fn brief(side: &Side) -> AccountBrief {
     }
 }
 
-/// The member list a v3 server sends with every guild. The one in this tree
-/// leaves it empty; drop this once it fills [`GuildInfo::members`].
-fn tell_members(ctx: &EguiContext, to: &Side, guild: &GuildInfo, members: &[&Side]) {
-    let guild = GuildInfo {
-        members: members.iter().map(|s| brief(s)).collect(),
-        ..guild.clone()
-    };
-    to.inject(ctx, WsServerBody::GuildJoined { guild });
-}
-
 /// The owner restarts, so nothing but the member list says who else is in the
 /// guild. One member's key cannot be delivered at first: their message waits,
 /// also across a restart of theirs, and opens once the share gets through.
@@ -539,9 +530,6 @@ async fn every_member_gets_the_key_even_late(instance: &Instance) {
 
     owner.restart(&rt, &ctx).await;
     let members = [&owner, &bob, &carol];
-    for side in members {
-        tell_members(&ctx, side, &guild, &members);
-    }
     resubscribe(&members).await;
     instance.drop_one_time_keys(carol.account_id).await;
 
@@ -566,7 +554,6 @@ async fn every_member_gets_the_key_even_late(instance: &Instance) {
 
     // Publishes new one-time keys, so the owner's next try goes through.
     carol.restart(&rt, &ctx).await;
-    tell_members(&ctx, &carol, &guild, &[&owner, &bob, &carol]);
     carol
         .wait_for_plaintext(first.id, ch, "welcome", "carol reads it at last")
         .await;
@@ -649,10 +636,6 @@ async fn a_changed_identity_blocks_until_accepted(instance: &Instance) {
     bob.reinstall(&rt, &ctx, PASSWORD).await;
     let new_key = brief(&bob).identity_key;
     assert_ne!(old_key, new_key);
-    // A v3 server discards the one-time keys of the previous identity.
-    instance.drop_one_time_keys(bob.account_id).await;
-    let engine = bob.engine().expect("engine");
-    bysyc_client::net::publish_keys(&bob.net, &engine).await;
     open_dm(&bob, alice.account_id).await;
 
     // Alice learns of the new key with the next Ready.

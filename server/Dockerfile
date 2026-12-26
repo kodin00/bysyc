@@ -1,20 +1,25 @@
 # Build context must be the workspace root (docker-compose.yml sets this).
-# NOTE: plain `cargo build` busts the cache on every source change — switch to
-# cargo-chef when build times start to hurt.
-FROM rust:1.99 AS build
+FROM rust:1.99.0-trixie AS build
 WORKDIR /build
+# Dependencies first, against stub sources, so only a manifest or lockfile
+# change rebuilds them. Cargo has to load every workspace member, client
+# included, but the server never depends on it: the stub is all it ever gets.
 COPY Cargo.toml Cargo.lock ./
-COPY common ./common
-# Only the manifest is needed for workspace resolution — the server never
-# depends on the client, so copying the whole client tree would bust the
-# build cache on every client-only change for no benefit.
-COPY client/Cargo.toml ./client/Cargo.toml
-COPY server ./server
-RUN cargo build --release -p bysyc-server
+COPY common/Cargo.toml ./common/
+COPY client/Cargo.toml ./client/
+COPY server/Cargo.toml ./server/
+RUN mkdir common/src client/src server/src \
+    && touch common/src/lib.rs client/src/lib.rs server/src/lib.rs \
+    && echo 'fn main() {}' > server/src/main.rs \
+    && cargo build --release --locked -p bysyc-server
+COPY common/src ./common/src
+COPY server/src ./server/src
+# The copied files keep their older mtimes; touch them so cargo sees a change.
+RUN touch common/src/lib.rs server/src/lib.rs server/src/main.rs \
+    && cargo build --release --locked -p bysyc-server
 
-# Runtime must match the builder's glibc (rust:1.99 is trixie, glibc >= 2.38;
-# bookworm's 2.36 fails with "GLIBC_2.38 not found").
-FROM debian:trixie-slim
+# Same Debian release as the builder: the binary needs its glibc or newer.
+FROM debian:trixie-20261218-slim
 # ca-certificates: any outbound TLS the server makes. tini: PID 1 that reaps
 # zombies and forwards SIGTERM for clean shutdown. wget: the healthcheck
 # probe (usable by the non-root bysyc user — apt installs it 0755).
@@ -27,5 +32,5 @@ RUN useradd -r -u 1000 -M -s /usr/sbin/nologin bysyc
 USER bysyc
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 \
-    CMD ["wget", "-qO-", "localhost:8080/healthz"]
+    CMD ["wget", "-qO-", "http://127.0.0.1:8080/healthz"]
 ENTRYPOINT ["tini", "--", "bysyc-server"]
