@@ -583,6 +583,7 @@ impl Store {
                 name: r.get(1)?,
                 owner_id: r.get(2)?,
                 channels: Vec::new(),
+                members: Vec::new(),
             })
         }) else {
             return out;

@@ -1,0 +1,17 @@
+# Adds the reverse proxy to the stack under test, running the shipped Caddyfile
+# over plain HTTP on a loopback port. Paths are relative to the repo root.
+services:
+  proxy:
+    image: caddy:2.11.9-alpine
+    environment:
+      BYSYC_DOMAIN: http://localhost:${PROXY_PORT:?}
+      BYSYC_SERVER_UPSTREAM: server:8080
+      BYSYC_S3_UPSTREAM: seaweedfs:8333
+    ports:
+      - "127.0.0.1:${PROXY_PORT}:${PROXY_PORT}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [edge]
+    depends_on:
+      server:
+        condition: service_healthy

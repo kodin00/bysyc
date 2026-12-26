@@ -160,6 +160,7 @@ async fn guild_info(pool: &sqlx::PgPool, guild_id: i64) -> ApiResult<GuildInfo> 
         name,
         owner_id,
         channels,
+        members: Vec::new(),
     })
 }
 
@@ -220,6 +221,7 @@ async fn create_guild(
                 name: "general".into(),
             },
         ],
+        members: Vec::new(),
     }))
 }
 
@@ -262,6 +264,7 @@ async fn list_guilds(
                 name,
                 owner_id,
                 channels: Vec::new(),
+                members: Vec::new(),
             });
             guilds.last_mut().expect("just pushed")
         };

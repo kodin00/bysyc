@@ -18,6 +18,9 @@ pub struct AppState {
     /// connection pool in Arcs, so the clone in `AppState` reuses the same
     /// TCP pool instead of dialing per request.
     pub s3: aws_sdk_s3::Client,
+    /// Same gateway under its public endpoint; only signs URLs for clients
+    /// (see `s3.rs`), never sends a request.
+    pub s3_presign: aws_sdk_s3::Client,
     pub config: Config,
 }
 

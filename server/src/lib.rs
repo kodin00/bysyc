@@ -29,12 +29,14 @@ pub async fn boot(config: &Config) -> anyhow::Result<db::AppState> {
     // Not a clone of `redis` (a manager clone shares one connection): a
     // second manager so event publishes get their own pipe.
     let redis_events = redis::aio::ConnectionManager::new(redis_client).await?;
-    let s3 = s3::client(config);
+    let s3 = s3::client(config, &config.s3_endpoint);
+    let s3_presign = s3::client(config, &config.s3_public_endpoint);
     Ok(AppState {
         pg,
         redis,
         redis_events,
         s3,
+        s3_presign,
         config: config.clone(),
     })
 }

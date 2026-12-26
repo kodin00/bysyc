@@ -13,40 +13,21 @@ Everything in Docker:
 
 ```
 mise install
-cp .env.example .env      # set POSTGRES_PASSWORD, TURN_PASSWORD, S3 keys,
-                          # TURN_ADDR (and COTURN_EXTERNAL_IP on a VPS)
-# put the same S3 keys into deploy/seaweedfs/s3.json (schema below)
-docker compose up -d --build
+deploy/init-env.sh        # writes .env with random secrets
+docker compose up -d --build --wait
 curl localhost:8080/healthz   # → ok
 mise run dev-client
 ```
 
-`deploy/seaweedfs/s3.json` enforces SigV4 auth on the SeaweedFS S3
-gateway (compose mounts it read-only at
-`-s3.config=/etc/seaweedfs/s3.json`). Put the same `S3_ACCESS_KEY` /
-`S3_SECRET_KEY` from `.env` into a `bysyc` identity; the bysyc server
-is the only S3 client. Minimal shape:
-
-```json
-{
-  "identities": [
-    {
-      "name": "bysyc",
-      "credentials": [
-        { "accessKey": "<S3_ACCESS_KEY>", "secretKey": "<S3_SECRET_KEY>" }
-      ],
-      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
-    }
-  ]
-}
-```
-
-`deploy/seaweedfs/s3.json.example` will hold the canonical template.
+As generated, `.env` only serves clients on the same machine. For anything
+else, follow [docs/deployment.md](docs/deployment.md): it covers TLS, the
+public addresses for attachments and calls, backups, and upgrades.
 
 Or dev on the host — backing services in Docker only (don't also
 `docker compose up`: both claim port 8080):
 
 ```
+deploy/init-env.sh        # once
 mise run infra-up         # postgres, redis, seaweedfs, coturn
 mise run dev-server
 mise run dev-client       # another terminal
@@ -58,17 +39,21 @@ Registration is invite-gated; every code works exactly once. First boot
 against a fresh database prints a first-registration token to the server
 logs (`docker compose logs server`) — the first person to register with it
 becomes the Instance admin. The admin mints further single-use invite codes
-from the client's Settings → Invites panel; the operator can also mint one
-from the host:
+from the client's Settings → Invites panel; the operator can also mint one:
 
 ```
-set -a; . ./.env; set +a; cargo run -q -p bysyc-server -- make-invite
+docker compose exec server bysyc-server make-invite
 ```
+
+(host-side dev: `. deploy/dev-env.sh; cargo run -q -p bysyc-server -- make-invite`)
 
 Friends register from the client's login screen (Register tab, paste the
-code). For friends on other machines: point the client at
-`http://<your-ip>:8080` — in dev mode set `BIND_ADDR=0.0.0.0:8080`, and set
-`TURN_ADDR` to your LAN address (e.g. `192.168.1.10:3478`) so calls work.
+code). For friends on other machines, deploy it properly
+([docs/deployment.md](docs/deployment.md)). To try it on a LAN with the
+host-side dev server, set `BIND_ADDR=0.0.0.0:8080`,
+`TURN_ADDR=<your-ip>:3478` and `COTURN_EXTERNAL_IP=<your-ip>` in `.env`, and
+point the client at `http://<your-ip>:8080`. Attachments still need the
+reverse proxy: the S3 gateway only listens on loopback.
 
 ## Commands
 
@@ -79,6 +64,7 @@ mise run dev-client     # desktop client
 mise run infra-up       # start postgres/redis/seaweedfs/coturn
 mise run infra-down     # stop them
 mise run test-e2e       # live two-account e2e test (needs dev-server)
+mise run test-smoke     # build and exercise the whole compose stack
 mise run release        # optimized workspace build
 ```
 
@@ -99,5 +85,4 @@ layering, mesh WebRTC + TURN, pure-Rust egui client).
 - One device per account — a second login supersedes the first.
 - Calls are audio-only, max 6 speakers per channel; video/SFU is v2.
 - No read receipts, message editing, or reactions.
-- TURN uses one static shared credential; attachment metadata isn't kept
-  across client restarts.
+- Attachment metadata isn't kept across client restarts.

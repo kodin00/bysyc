@@ -11,7 +11,7 @@
 //!   · `DELETE /friends/{id}`
 //! - `GET /channels/{id}/messages?before=<id>&limit=<n>` ([`MessagePage`])
 //! - `GET /attachments/{id}/download-url` ([`DownloadUrlResponse`])
-//! - `GET /ws?token=...&protocol=2` (WebSocket; frames are binary MessagePack)
+//! - `GET /ws?token=...&protocol=3` (WebSocket; frames are binary MessagePack)
 //!
 //! The paths below are the client's assumed contract for endpoints whose
 //! routes the server crate still owns (server modules are stubs at the time
@@ -1003,14 +1003,14 @@ mod tests {
         // http → ws, https → wss, no scheme → ws prefix, trailing slash
         // trimmed, token percent-encoded, protocol version appended.
         let url = ws_url_from_base("http://127.0.0.1:8080", "tok");
-        assert_eq!(url, "ws://127.0.0.1:8080/ws?token=tok&protocol=2");
+        assert_eq!(url, "ws://127.0.0.1:8080/ws?token=tok&protocol=3");
         let url = ws_url_from_base("https://example.com/", "tok");
-        assert_eq!(url, "wss://example.com/ws?token=tok&protocol=2");
+        assert_eq!(url, "wss://example.com/ws?token=tok&protocol=3");
         let url = ws_url_from_base("http://localhost:8080/", "a b%+");
-        assert_eq!(url, "ws://localhost:8080/ws?token=a%20b%25%2B&protocol=2");
+        assert_eq!(url, "ws://localhost:8080/ws?token=a%20b%25%2B&protocol=3");
         // A bare host (no scheme) is treated as http → ws.
         let url = ws_url_from_base("127.0.0.1:8080", "tok");
-        assert_eq!(url, "ws://127.0.0.1:8080/ws?token=tok&protocol=2");
+        assert_eq!(url, "ws://127.0.0.1:8080/ws?token=tok&protocol=3");
     }
 
     #[test]
