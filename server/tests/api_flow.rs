@@ -46,6 +46,9 @@ async fn err_body(resp: reqwest::Response) -> ApiError {
 #[tokio::test]
 async fn auth_register_login_me_round_trip() {
     let h = setup().await;
+    // The first account on a fresh database becomes the admin; seed one so
+    // alice is an ordinary registrant whichever test runs first.
+    mint_admin(&h.state).await;
     let invite = mint_invite(&h.state).await;
     let name = unique_name("alice");
 

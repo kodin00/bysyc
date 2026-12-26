@@ -232,15 +232,10 @@ async fn voice_flow_against_testcontainers() {
     expect_voice_state(&mut observer, voice_id, &[a, b]).await;
 
     // -- fill to the cap (6), observer sees each snapshot grow.
-    for id in &ids[2..6] {
-        ok(join(&h.state, voice_id, *id).await, "filler joins");
+    for i in 2..6 {
+        ok(join(&h.state, voice_id, ids[i]).await, "filler joins");
+        expect_voice_state(&mut observer, voice_id, &ids[..=i]).await;
     }
-    expect_voice_state(
-        &mut observer,
-        voice_id,
-        &[a, b, ids[2], ids[3], ids[4], ids[5]],
-    )
-    .await;
     assert_eq!(MAX_PARTICIPANTS, 6, "fixture assumes a 6-participant cap");
 
     // -- G (the 7th) is rejected with VoiceChannelFull.
