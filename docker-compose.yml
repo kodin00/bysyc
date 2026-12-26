@@ -65,7 +65,7 @@ services:
 
   seaweedfs:
     <<: *hardening
-    image: chrislusf/seaweedfs:3.80
+    image: chrislusf/seaweedfs:4.59
     # Single-process mode: master + volume + filer + S3 gateway in one container.
     # The identity file is generated from .env on every start and names one
     # identity, bysyc: every S3 request has to be signed with its key, and there
