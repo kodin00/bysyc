@@ -1,0 +1,10 @@
+# Only what server/Dockerfile copies. An allowlist, so secrets (.env,
+# deploy/seaweedfs/s3.json), .git and target/ never reach the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!common/Cargo.toml
+!common/src
+!server/Cargo.toml
+!server/src
+!client/Cargo.toml
