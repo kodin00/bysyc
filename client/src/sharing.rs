@@ -413,7 +413,7 @@ pub async fn check_own_identity(state: Arc<Mutex<ClientState>>, net: Net) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::crypto::MemKeyStore;
     use crate::state::apply_server_msg;
@@ -424,10 +424,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const ME: i64 = 1;
-    const BOB: i64 = 2;
-    const DM: i64 = 200;
+    pub(crate) const BOB: i64 = 2;
+    pub(crate) const DM: i64 = 200;
 
-    fn engine() -> Engine {
+    pub(crate) fn engine() -> Engine {
         Engine::new(Arc::new(MemKeyStore::default()), "pass".into()).unwrap()
     }
 
@@ -503,7 +503,7 @@ mod tests {
     }
 
     /// Signed in with a DM with Bob, whose identity is known.
-    fn world(bob: &Engine) -> (Arc<Mutex<ClientState>>, Arc<Engine>) {
+    pub(crate) fn world(bob: &Engine) -> (Arc<Mutex<ClientState>>, Arc<Engine>) {
         let state: Arc<Mutex<ClientState>> = Arc::default();
         let mine = Arc::new(engine());
         guard(&state).pending_engine = Some(Arc::clone(&mine));

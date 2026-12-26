@@ -227,3 +227,53 @@ pub fn locked_hint(why: Locked) -> &'static str {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sharing::tests::{BOB, DM, engine, world};
+
+    /// All text a frame draws.
+    fn drawn(ui: impl FnMut(&mut egui::Ui)) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        let mut frame = egui::Context::default().run_ui(egui::RawInput::default(), ui);
+        frame.textures_delta.clear();
+        for clipped in &frame.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_changed_key_is_announced_with_both_fingerprints() {
+        let (bob, new) = (engine(), engine().identity_key());
+        let old = bob.identity_key();
+        let (state, _) = world(&bob);
+        let store = Arc::new(Mutex::new(
+            Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        let rt = tokio::runtime::Handle::current();
+        let show = |channel| drawn(|ui| warnings(ui, &state, &store, &rt, channel));
+        assert_eq!(show(Some(DM)), "");
+
+        guard(&state).main_mut().unwrap().trust.observe(BOB, &new);
+        for channel in [Some(DM), None] {
+            let text = show(channel);
+            assert!(text.contains("bob's identity key changed."), "{text}");
+            assert!(text.contains(&fingerprint(&old)), "{text}");
+            assert!(text.contains(&fingerprint(&new)), "{text}");
+            assert!(text.contains("Accept new key"), "{text}");
+        }
+        assert_eq!(show(Some(DM + 1)), "", "another channel is not affected");
+    }
+}
