@@ -17,6 +17,7 @@ use bysyc_common::protocol::{
     FriendList, GuildInfo, GuildInviteDto, JoinGuildRequest, MessageDto, MessageKind, MessagePage,
     OpenDmRequest, SendMessageRequest,
 };
+use bysyc_server::session;
 use common::{login, mint_admin, mint_invite, register, register_status, setup, unique_name};
 
 /// `reqwest::Client` with a generous timeout for container-backed tests.
@@ -129,6 +130,40 @@ async fn second_login_invalidates_prior_session() {
         .await
         .expect("decode me with token2");
     assert_eq!(me.id, id, "the second login's token resolves the account");
+}
+
+/// Simultaneous logins must not leave more than one token live.
+#[tokio::test]
+async fn concurrent_logins_leave_one_live_session() {
+    let h = setup().await;
+    let invite = mint_invite(&h.state).await;
+    let name = unique_name("carol");
+    let (first, id) = register(&h.base_url, &name, "pw12345", &invite).await;
+    let info: AccountInfo = http()
+        .get(format!("{}/auth/me", h.base_url))
+        .bearer_auth(&first)
+        .send()
+        .await
+        .expect("me")
+        .json()
+        .await
+        .expect("decode me");
+
+    // Straight at the session store: the HTTP route's per-IP rate limit would
+    // cap the contention.
+    let mut logins = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let (redis, info) = (h.state.redis.clone(), info.clone());
+        logins.spawn(async move { session::create(&redis, id, &info).await.expect("create") });
+    }
+    let mut tokens = logins.join_all().await;
+    tokens.push(first);
+
+    let mut live = 0;
+    for token in &tokens {
+        live += usize::from(session::validate(&h.state.redis, token).await.is_ok());
+    }
+    assert_eq!(live, 1, "exactly one token survives concurrent logins");
 }
 
 // ---------------------------------------------------------------------------
