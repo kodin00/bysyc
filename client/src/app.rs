@@ -160,12 +160,12 @@ impl eframe::App for BysycApp {
 /// Variable font; epaint renders the default (Regular) instance.
 const NOTO_EMOJI: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
 
-/// Replace epaint's bundled 2019 `NotoEmoji-Regular` (already a fallback in
-/// both default families) with the current one from [`NOTO_EMOJI`]. Called
+/// Replace epaint's bundled 2019 `NotoEmoji-Regular` (a fallback in both
+/// default families via egui's `monochrome_emoji_fonts` feature) with the current one from [`NOTO_EMOJI`]. Called
 /// once at app creation; `Context::set_fonts` rebuilds the font atlas, so
 /// re-created apps are fine too.
 ///
-/// egui/epaint 0.36 rasterize fonts with skrifa and draw flat-color glyph
+/// egui/epaint rasterize fonts with skrifa and draw flat-color glyph
 /// outlines only — bitmap color-emoji formats (Apple Color Emoji sbix, CBDT,
 /// COLR) have no path, so anything outside the registered font set renders
 /// as tofu. The bundled copy predates Unicode 11 (even 🙂 is missing);
