@@ -413,12 +413,17 @@ impl SessionCore {
         self.handle_offer(from, sdp, out);
     }
 
-    fn create_peer(&mut self, account: &AccountBrief, offer: bool, out: &mut Vec<OutSignal>) {
-        if self.peers.len() >= MAX_PARTICIPANTS.saturating_sub(1) {
-            return;
-        }
-        if self.peers.iter().any(|p| p.account.id == account.id) {
-            return;
+    /// Index of the new peer; `None` if the Call is full or has them already.
+    fn create_peer(
+        &mut self,
+        account: &AccountBrief,
+        offer: bool,
+        out: &mut Vec<OutSignal>,
+    ) -> Option<usize> {
+        if self.peers.len() >= MAX_PARTICIPANTS.saturating_sub(1)
+            || self.peers.iter().any(|p| p.account.id == account.id)
+        {
+            return None;
         }
         let rtc = Rtc::builder()
             .set_rtp_mode(true)
@@ -465,6 +470,7 @@ impl SessionCore {
         // Late candidates advertised to earlier peers must also reach this
         // one; re-emit host + turn candidates for it specifically.
         self.emit_existing_candidates(idx, out);
+        Some(idx)
     }
 
     /// After creating a peer, tell it about candidates the other peers
@@ -571,6 +577,15 @@ impl SessionCore {
         }
         self.join_by = None;
         self.roster = participants.to_vec();
+        // Drop departures, first: in a full Call they make room.
+        let ids: Vec<i64> = participants.iter().map(|a| a.id).collect();
+        self.peers.retain(|p| {
+            let keep = ids.contains(&p.account.id);
+            if !keep {
+                self.dropped_sinks.push(p.sink.clone());
+            }
+            keep
+        });
         // Add new arrivals (offer when we hold the lower id).
         let current: Vec<i64> = self.peers.iter().map(|p| p.account.id).collect();
         for account in participants {
@@ -581,15 +596,6 @@ impl SessionCore {
         }
         // Whoever arrives from here on starts from nothing, as usual.
         self.offer_to_all = false;
-        // Drop departures.
-        let ids: Vec<i64> = participants.iter().map(|a| a.id).collect();
-        self.peers.retain(|p| {
-            let keep = ids.contains(&p.account.id);
-            if !keep {
-                self.dropped_sinks.push(p.sink.clone());
-            }
-            keep
-        });
         // Deferred offers now resolvable.
         if !self.deferred_offers.is_empty() {
             let deferred = std::mem::take(&mut self.deferred_offers);
@@ -679,11 +685,9 @@ impl SessionCore {
                     }
                     CallKind::Channel => self.roster.iter().find(|a| a.id == from).cloned(),
                 };
-                match known {
-                    Some(peer) => {
-                        self.create_peer(&peer, false, out);
-                        self.accept_offer(self.peers.len() - 1, sdp, out);
-                    }
+                match known.and_then(|peer| self.create_peer(&peer, false, out)) {
+                    Some(idx) => self.accept_offer(idx, sdp, out),
+                    // Not listed yet, or no room until somebody is off the list.
                     None if self.kind == CallKind::Channel => {
                         self.deferred_offers.retain(|(id, _)| *id != from);
                         if self.deferred_offers.len() < MAX_EARLY_OFFERS {
@@ -1977,6 +1981,49 @@ mod tests {
         assert!(
             cands.iter().any(|k| matches!(k, CallSignalKind::Candidate { candidate, .. } if candidate.contains("typ srflx")))
         );
+    }
+
+    /// An offer as `from` would send it in a voice channel.
+    fn channel_offer(from: i64, to: i64) -> String {
+        let mut core = SessionCore::new(from, CallKind::Channel, Instant::now());
+        core.set_local(&["127.0.0.1:45002".parse().unwrap()], &mut Vec::new());
+        core.offer_to_all();
+        let mut out = Vec::new();
+        core.apply_roster(&[account(from, "x"), account(to, "y")], &mut out);
+        out.into_iter()
+            .find_map(|s| match s.kind {
+                CallSignalKind::Offer { sdp } => Some(sdp),
+                _ => None,
+            })
+            .expect("an offer")
+    }
+
+    #[test]
+    fn someone_can_take_a_place_in_a_full_call() {
+        let me = 30;
+        let list = |ids: &[i64]| ids.iter().map(|&id| account(id, "p")).collect::<Vec<_>>();
+        let mut core = SessionCore::new(me, CallKind::Channel, Instant::now());
+        core.set_local(&["127.0.0.1:45001".parse().unwrap()], &mut Vec::new());
+        core.apply_roster(&list(&[me, 1, 2, 3, 4, 5]), &mut Vec::new());
+        assert_eq!(core.peer_count(), MAX_PARTICIPANTS - 1);
+
+        // 5 leaves and 6 joins; one list tells both.
+        let mut out = Vec::new();
+        core.apply_roster(&list(&[me, 1, 2, 3, 4, 6]), &mut out);
+        let peers: Vec<i64> = core.peers.iter().map(|p| p.account.id).collect();
+        assert_eq!(peers, [1, 2, 3, 4, 6]);
+
+        // A list beyond the limit: the offer waits for room, and nobody
+        // else's connection takes it.
+        core.apply_roster(&list(&[me, 1, 2, 3, 4, 6, 7]), &mut out);
+        out.clear();
+        let sdp = channel_offer(7, me);
+        core.handle_signal(7, CallSignalKind::Offer { sdp }, &mut out);
+        assert!(out.is_empty());
+        core.apply_roster(&list(&[me, 1, 2, 3, 4, 7]), &mut out);
+        let answered = |s: &OutSignal| matches!(s.kind, CallSignalKind::Answer { .. });
+        let answers: Vec<i64> = out.iter().filter(|s| answered(s)).map(|s| s.to).collect();
+        assert_eq!(answers, [7]);
     }
 
     #[test]
