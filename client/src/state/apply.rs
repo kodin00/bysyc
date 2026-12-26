@@ -247,8 +247,9 @@ pub fn apply_server_msg(
             st.login_error = None;
             if let Phase::LoggedIn(m) = &mut st.phase {
                 // Reconnect resync: replace the server-owned world, keep
-                // local caches (messages, selection, voice, pending signals,
-                // crypto state).
+                // local caches (messages, selection, pending signals, crypto
+                // state). Who is in which Call follows as one `VoiceState`
+                // per occupied channel; one that emptied meanwhile has none.
                 m.online = friends.iter().filter(|f| f.online).map(|f| f.id).collect();
                 m.account = account;
                 m.friends = friends;
@@ -256,6 +257,7 @@ pub fn apply_server_msg(
                 m.outgoing_requests = outgoing_requests;
                 m.guilds = guilds;
                 m.dms = dm_channels;
+                m.voice.clear();
                 m.connection = ConnStatus::Online;
                 m.validate_selection();
             } else {
@@ -857,6 +859,19 @@ mod apply_tests {
                 .unwrap_or(false),
             "empty snapshot clears the channel"
         );
+    }
+
+    /// The Instance only names occupied channels after a `Ready`.
+    #[test]
+    fn a_new_connection_starts_without_participants() {
+        let f = Fixture::new();
+        f.apply(ready_world());
+        f.apply(WsServerBody::VoiceState {
+            channel_id: 1001,
+            participants: vec![brief(2, "friend", true)],
+        });
+        f.apply(ready_world());
+        assert_eq!(f.with_main(|m| m.voice.len()), Some(0));
     }
 
     /// CallSignal entries are capped at `MAX_PENDING_SIGNALS` (128); the
