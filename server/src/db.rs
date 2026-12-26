@@ -95,6 +95,14 @@ const MIGRATION_4: &str = r#"
 ALTER TABLE accounts ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT FALSE;
 "#;
 
+/// Migration 5: which gateway connection a voice participation belongs to, so
+/// an old connection's teardown cannot end the Call its successor joined.
+/// Existing rows belong to no live connection; the account's next connect
+/// sweeps them, as it does today.
+const MIGRATION_5: &str = r#"
+ALTER TABLE voice_participants ADD COLUMN conn_id TEXT NOT NULL DEFAULT '';
+"#;
+
 /// Every migration in application order: `(version, sql)`. Append-only —
 /// never edit or reorder a shipped entry.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -102,6 +110,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, MIGRATION_2),
     (3, MIGRATION_3),
     (4, MIGRATION_4),
+    (5, MIGRATION_5),
 ];
 
 /// S1: apply all embedded migrations in order, guarded by schema_migrations.
@@ -155,33 +164,56 @@ pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// On a fresh database (no accounts yet), mint the single first-registration
-/// token and print it. The operator hands it to whoever should become the
-/// admin; redeeming it via `POST /auth/register` makes that account the admin
-/// (first registrant wins, see `auth::register`). Never reprints once any
-/// account exists — an already-bootstrapped instance is left alone.
+/// Taken (transaction-scoped) by everything whose outcome depends on how many
+/// accounts exist: registration and [`bootstrap`].
+pub(crate) const REGISTRATION_LOCK: &str =
+    "SELECT pg_advisory_xact_lock(hashtext('bysyc:register'))";
+
+/// On a fresh database (no accounts yet), print the first-registration token.
+/// The operator hands it to whoever should become the admin; redeeming it via
+/// `POST /auth/register` makes that account the admin (first registrant wins,
+/// see `auth::register`). Never prints once any account exists — an
+/// already-bootstrapped instance is left alone.
 pub async fn bootstrap(state: &AppState) -> anyhow::Result<()> {
-    let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
-        .fetch_one(&state.pg)
-        .await?;
-    if accounts > 0 {
-        return Ok(());
+    if let Some(code) = first_registration_code(&state.pg).await? {
+        // Bare line on stdout, the one invite code that reaches the logs, so
+        // the operator can copy it straight out of `docker compose logs`.
+        println!("first-registration token (sign up with it to become the admin): {code}");
     }
-
-    let code = new_invite_code();
-    let mut tx = state.pg.begin().await?;
-    sqlx::query("INSERT INTO registration_invites(code) VALUES ($1)")
-        .bind(&code)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-
-    // Bare line on stdout so the operator can copy it straight out of
-    // `docker compose logs` without scrubbing prose; the tracing line is
-    // for structured logs / log shippers.
-    println!("first-registration token (sign up with it to become the admin): {code}");
-    tracing::info!("first-registration token: {code}");
     Ok(())
+}
+
+/// The code to print while no account exists: an unused one from an earlier
+/// boot if there is any, so restarts don't pile up valid codes, else a new
+/// one. `None` once an account exists.
+async fn first_registration_code(pg: &sqlx::PgPool) -> anyhow::Result<Option<String>> {
+    let mut tx = pg.begin().await?;
+    sqlx::query(REGISTRATION_LOCK).execute(&mut *tx).await?;
+    let has_accounts: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts)")
+        .fetch_one(&mut *tx)
+        .await?;
+    if has_accounts {
+        return Ok(None);
+    }
+    let unused: Option<String> = sqlx::query_scalar(
+        "SELECT code FROM registration_invites WHERE used_by IS NULL \
+         ORDER BY created_at, code LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let code = match unused {
+        Some(code) => code,
+        None => {
+            let code = new_invite_code();
+            sqlx::query("INSERT INTO registration_invites(code) VALUES ($1)")
+                .bind(&code)
+                .execute(&mut *tx)
+                .await?;
+            code
+        }
+    };
+    tx.commit().await?;
+    Ok(Some(code))
 }
 
 /// S1: `bysyc-server make-invite` — mint + print one registration invite code.

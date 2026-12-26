@@ -86,10 +86,10 @@ pub(crate) fn check_ciphertext(content: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Channel-membership predicate shared by [`can_read`] and the send path's
-/// check and write queries: account `$2` may act on channel `$1` when it is
-/// a member of the owning guild or a participant in the DM. Nonexistent
-/// channels read false. Queries embedding it are wrapped in
+/// Read predicate: account `$2` may read channel `$1` when it is a member of
+/// the owning guild or a participant in the DM, current Friends or not: a DM's
+/// history outlives the friendship. Nonexistent channels read false. Queries
+/// embedding it (or [`CAN_POST`]) are wrapped in
 /// [`AssertSqlSafe`]: the interpolation is this compile-time constant, so
 /// nothing user-controlled ever reaches the SQL text.
 const MEMBER_OF: &str = "EXISTS (SELECT 1 FROM channels c \
@@ -99,6 +99,18 @@ const MEMBER_OF: &str = "EXISTS (SELECT 1 FROM channels c \
                     WHERE gm.guild_id = c.guild_id AND gm.account_id = $2) \
             OR dc.a = $2 OR dc.b = $2))";
 
+/// Participation predicate: account `$2` may act in channel `$1` (send, type,
+/// signal calls, open attachments) when it is a member of the owning guild,
+/// or a participant in the DM and still Friends with the other side. DM and
+/// friendship pairs are both stored `a < b`.
+pub(crate) const CAN_POST: &str = "EXISTS (SELECT 1 FROM channels c \
+     LEFT JOIN dm_channels dc ON dc.channel_id = c.id \
+     WHERE c.id = $1 \
+       AND (EXISTS (SELECT 1 FROM guild_members gm \
+                    WHERE gm.guild_id = c.guild_id AND gm.account_id = $2) \
+            OR ((dc.a = $2 OR dc.b = $2) \
+                AND EXISTS (SELECT 1 FROM friends f WHERE f.a = dc.a AND f.b = dc.b))))";
+
 /// Whether `me` can read `channel_id`: member of the owning guild, or a
 /// participant in the DM. Nonexistent channels read as false.
 pub(crate) async fn can_read(pg: &PgPool, me: i64, channel_id: i64) -> sqlx::Result<bool> {
@@ -107,6 +119,20 @@ pub(crate) async fn can_read(pg: &PgPool, me: i64, channel_id: i64) -> sqlx::Res
         .bind(me)
         .fetch_one(pg)
         .await
+}
+
+/// Whether `me` may act in `channel_id` right now (see [`CAN_POST`]).
+pub(crate) async fn can_post(pg: &PgPool, me: i64, channel_id: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!("SELECT {CAN_POST}")))
+        .bind(channel_id)
+        .bind(me)
+        .fetch_one(pg)
+        .await
+}
+
+/// The answer to a [`CAN_POST`] that came back false.
+pub(crate) fn cannot_post() -> ApiError {
+    ApiError::forbidden("not a member of this channel, or no longer friends")
 }
 
 /// `MessageKind` <-> its `messages.kind` column spelling.
@@ -162,7 +188,7 @@ async fn send_message(
     // Both preconditions in one round trip: channel membership, and — only
     // when the request is a reply — that the target lives in this channel.
     let checks = sqlx::query(AssertSqlSafe(format!(
-        "SELECT {MEMBER_OF} AS member, \
+        "SELECT {CAN_POST} AS member, \
          ($3::bigint IS NULL \
           OR EXISTS (SELECT 1 FROM messages WHERE id = $3 AND channel_id = $1)) AS reply_ok"
     )))
@@ -172,7 +198,7 @@ async fn send_message(
     .fetch_one(&state.pg)
     .await?;
     if !checks.try_get::<bool, _>("member")? {
-        return Err(ApiError::forbidden("not a member of this channel"));
+        return Err(cannot_post());
     }
     if !checks.try_get::<bool, _>("reply_ok")? {
         return Err(ApiError::invalid(
@@ -192,7 +218,7 @@ async fn send_message(
                 "INSERT INTO messages \
                      (channel_id, sender_id, kind, content, reply_to, attachment_id) \
                  SELECT $1, $2, $3, $4, $5, NULL \
-                 WHERE {MEMBER_OF} \
+                 WHERE {CAN_POST} \
                  RETURNING id, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_ms"
             )))
             .bind(channel_id)
@@ -204,23 +230,23 @@ async fn send_message(
             .await?;
             match row {
                 Some(r) => (r.try_get("id")?, r.try_get("created_at_ms")?, None),
-                None => {
-                    return Err(ApiError::forbidden("not a member of this channel"));
-                }
+                None => return Err(cannot_post()),
             }
         }
         Some(att_id) => {
-            // Claim + insert as one statement: `locked` takes the
+            // Claim + insert as one statement, membership re-asserted like
+            // above: `locked` takes the
             // attachment row lock under the uploader/unclaimed guard, so a
             // concurrent send loses the lock race, locks nothing, inserts
             // nothing — the atomicity the old explicit transaction bought,
             // with none of its round trips. `ins` runs before `claim`
             // because the latter reads the former's RETURNING output, which
             // also satisfies the attachments.message_id foreign key.
-            let row = sqlx::query(
+            let row = sqlx::query(AssertSqlSafe(format!(
                 "WITH locked AS ( \
                      SELECT id FROM attachments \
                      WHERE id = $6 AND uploader_id = $2 AND message_id IS NULL \
+                       AND {CAN_POST} \
                      FOR UPDATE \
                  ), ins AS ( \
                      INSERT INTO messages \
@@ -237,8 +263,8 @@ async fn send_message(
                  SELECT i.id, i.created_at_ms, \
                         c.id AS att_id, c.name AS att_name, c.size AS att_size, \
                         c.nonce AS att_nonce, c.encrypted AS att_encrypted \
-                 FROM ins i CROSS JOIN claim c",
-            )
+                 FROM ins i CROSS JOIN claim c"
+            )))
             .bind(channel_id)
             .bind(me)
             .bind(message_kind_str(req.kind.clone()))
@@ -379,13 +405,13 @@ async fn page_messages(
 
 /// DELETE /channels/{id}/messages/{message_id} — remove one of the
 /// caller's own messages (chat or control alike; anyone else's yields
-/// [`ErrorCode::Forbidden`]). A message with an attached file takes its
+/// [`ErrorCode::Forbidden`]) from a channel the caller can read. A message with an attached file takes its
 /// attachments row and — best-effort — the stored object with it. Every
 /// subscriber of the channel, the deleter included, is pushed
 /// [`WsServerBody::MessageDeleted`]; history paging stops returning the
 /// message immediately.
 ///
-/// One round trip: authorization rides inside the DELETE predicate itself
+/// Ownership rides inside the DELETE predicate itself
 /// (no check-then-delete window), and the attachment row leaves in the
 /// same implicit transaction before the message's ON DELETE SET NULL can
 /// sever the link.
@@ -395,6 +421,9 @@ async fn delete_message(
     Path((channel_id, message_id)): Path<(i64, i64)>,
 ) -> ApiResult<StatusCode> {
     let me = auth.0;
+    if !can_read(&state.pg, me, channel_id).await? {
+        return Err(ApiError::forbidden("not a member of this channel"));
+    }
 
     // `del` deletes only the caller's own message in this channel; `att`
     // drops the attachment row(s) it owned and returns the object key(s).

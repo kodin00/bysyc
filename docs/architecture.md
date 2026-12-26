@@ -23,8 +23,8 @@ detail; this page is the one-host data flow.
                  │         │               presigned PUT/GET for ciphertext blobs;
                  │         │               SigV4 on every request; the bucket is private
                  │         └─► Redis :6379  (internal network)
-                 │               pub/sub fan-out: acct:{id}, chan:{id}
-                 │               + session tokens (GETEX) + presence keys (SET EX 90s)
+                 │               pub/sub fan-out: acct:{id}, chan:{id}, ctl:{id}
+                 │               + sessions (by token hash) + presence keys (SET EX 90s)
                  └─► Postgres :5432  (internal network)
                       accounts, friends, friend_requests, guilds, guild_members,
                       channels, dm_channels, messages, attachments,
@@ -52,26 +52,28 @@ them.
   surface is in [api.md](api.md). Bodies are JSON, built from the
   shared types in `common/src/protocol.rs` (the single contract
   between client and server). Sessions are one-per-account: a new
-  login deletes the account's prior token via the `sessacct:{id}`
-  pointer, so the old device gets 401 (see
+  login ends the account's prior session via the `sessacct:{id}`
+  pointer, so the old device gets 401 and its socket is closed (see
   [ADR-0007](adr/0007-one-device-session.md)).
-- **Realtime**: client -> Caddy -> `GET /ws?token=<token>&protocol=3`
-  -> axum WebSocket upgrade. Since protocol v2 the gateway carries
-  binary MessagePack frames (`encode_ws_server_msg` /
-  `decode_ws_client_msg` in `common/src/protocol.rs`); the read side
-  still accepts legacy JSON text frames from older clients. The first
-  frame on any connection is `Ready`, queued before any pub/sub event
-  by the single-writer task layout.
+- **Realtime**: client -> Caddy -> `GET /ws?protocol=3` (session token
+  as bearer header or query parameter) -> axum WebSocket upgrade. The
+  gateway carries binary MessagePack frames (`encode_ws_server_msg` /
+  `decode_ws_client_msg` in `common/src/protocol.rs`). The first frame
+  on any connection is `Ready`. The connection is subscribed to its
+  topics before the snapshot is taken, so nothing falls between the two.
 
 ## Pub/sub fan-out
 
 State mutations publish to Redis; the gateway subscribes and
-forwards. Two topic families:
+forwards. Three topic families:
 
 - `acct:{id}` (directed events): presence, friend requests, mailbox
   append, relayed call signals.
 - `chan:{id}` (channel events): messages, typing, voice state, for
   every channel the account can read.
+- `ctl:{id}` (instructions to the gateway, never forwarded): session
+  ended, newer connection opened, channel access revoked. They act on
+  live connections in whichever server process holds them.
 
 A small pool of shared subscriber workers (`WS_EVENT_WORKERS`, default
 4, spawned once in `main`) owns every Redis subscription in the
@@ -80,20 +82,23 @@ observes all of its topics on one ordered stream (a Megolm session
 share on `acct:{id}` arrives before the message it unlocks on
 `chan:{id}`). The worker transcodes each JSON pub/sub payload to a
 binary MessagePack frame once; every connection homed there reuses
-the same frame bytes. A lagging connection drops events and backfills
-via `GET /channels/{id}/messages`. Detail: `server/src/ws.rs`,
+the same frame bytes. No connection skips events silently: one that lags
+too far, or whose worker lost its Redis connection, is closed; the client
+reconnects to a fresh `Ready` and backfills via
+`GET /channels/{id}/messages`. Detail: `server/src/ws.rs`,
 `server/src/events.rs`.
 
 ## Voice (mesh WebRTC + TURN)
 
 A Call lives in a voice channel: presence in the channel is presence
-in the Call (see `CONTEXT.md`). Clients exchange SDP/ICE directly
+in the Call (see `CONTEXT.md`). Media flows directly
 peer-to-peer (full-mesh, DTLS-SRTP), so no server component ever sees
-media. coturn relays already-encrypted packets for peers behind hard
+it. coturn relays already-encrypted packets for peers behind hard
 NATs without decryption. Capped at 6 participants and audio-only for
 v1; the topology only breaks down with video. Signaling is relayed
 through the gateway as `WsClientBody::CallSignal` /
-`WsServerBody::CallSignal`. See
+`WsServerBody::CallSignal`, encrypted end to end between the peers: the
+Instance relays sealed signals and hangups only. See
 [ADR-0002](adr/0002-calls-mesh-webrtc-with-turn-relay.md), and
 [ADR-0010](adr/0010-turn-credentials-and-relay-isolation.md) for TURN
 credentials.

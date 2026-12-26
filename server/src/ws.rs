@@ -4,65 +4,76 @@
 //!
 //! 1. **Pre-upgrade checks** (failures stay inside the REST error envelope):
 //!    `protocol` must equal [`PROTOCOL_VERSION`] (else HTTP 400 +
-//!    `ErrorCode::ProtocolVersion`) and `token` must validate to an account
-//!    (else 401).
-//! 2. **Post-upgrade**: mark Redis presence (`presence:{id}` = "1", EX 90s),
-//!    fan out `Presence{online:true}` to friends + guild co-members, then
-//!    send `Ready` as the very first frame.
-//! 3. **Task layout** (one task per connection, single writer):
+//!    `ErrorCode::ProtocolVersion`) and the session token must validate to an
+//!    account (else 401). The token comes in `Authorization: Bearer`, or in
+//!    the `token` query parameter; it is never logged.
+//! 2. **Opening** ([`open`]), in this order: subscribe to the account's
+//!    topics and wait until Redis confirms; check that the session is still
+//!    live; claim the account (below); fan out `Presence{online:true}`; take
+//!    the `Ready` snapshot. Whatever is published from the subscription on is
+//!    buffered and follows `Ready`, so nothing falls between the two.
+//! 3. **Task layout** (single writer):
 //!
 //!    ```text
-//!    [bus forwarder task] --msgpack frames--> [out mpsc] --> [writer task] --> socket
-//!    [connection loop] ----direct replies------^
+//!    [forwarder task] ---msgpack frames--> [out mpsc] --> [writer task] --> socket
+//!    [connection loop] --direct replies-----^
 //!    ```
 //!
-//!    Every frame to the client is written by the writer task alone, in
-//!    order, so `Ready` precedes any pub/sub event.
+//!    `Ready` is queued before the forwarder starts, so it is always the
+//!    first frame.
 //! 4. **Event delivery — shared subscriber workers.** Instead of one Redis
 //!    pub/sub connection per WebSocket connection, a small pool of workers
 //!    (`WS_EVENT_WORKERS`, default 4; spawned once in `main`) owns every
 //!    Redis subscription in the process. Connections are homed
 //!    round-robin to one worker; that worker's single Redis connection
 //!    holds the union of its homed connections' topics, so a connection
-//!    sees its every topic (`acct:{me}` plus `chan:{c}` for each channel
-//!    `me` can read — recomputed at connect, on every client `Heartbeat`,
-//!    and after a successful `VoiceJoin`) arrive on one ordered stream,
-//!    preserving cross-topic publish order exactly like the old
-//!    per-connection subscriber did. Topic sets are refcounted per worker
+//!    sees its every topic (`acct:{me}`, `ctl:{me}`, plus `chan:{c}` for each
+//!    channel `me` can read) arrive on one ordered stream, preserving
+//!    cross-topic publish order. Topic sets are refcounted per worker
 //!    in the [`EventBus`]; a worker's first holder of a topic subscribes
-//!    it, its last holder out unsubscribes. Workers forward
-//!    `(topic, payload)` pairs into per-worker `tokio::sync::broadcast`
-//!    rings (transcoding each JSON payload to a binary MessagePack frame
-//!    once, so every connection homed on the worker reuses the same frame
-//!    bytes); each connection's forwarder task filters its home ring by its
-//!    own topics and forwards the frame verbatim. A connection that lags the
-//!    ring simply misses events — backfill is `GET /channels/{id}/messages`.
+//!    it, its last holder out unsubscribes. Workers forward events into
+//!    per-worker `tokio::sync::broadcast` rings (transcoding each JSON payload
+//!    to a binary MessagePack frame once, so every connection homed on the
+//!    worker reuses the same frame bytes); each connection's forwarder task
+//!    filters its home ring by its own topics and forwards the frame verbatim.
+//!
+//!    A connection never skips events silently: one that lags its ring, or
+//!    whose worker lost its Redis connection, is closed, and the client
+//!    reconnects to a fresh `Ready` and backfills history over REST.
+//!
 //!    A client that just joined a Guild or opened a DM should send a
-//!    `Heartbeat` to start receiving the new channel's events (the beat
-//!    resyncs subscriptions immediately — pub/sub delivery starts only once
-//!    the topic is subscribed, so a deferred sync would drop events).
-//! 5. **Server-side heartbeat interval** (30s): refreshes the presence TTL
-//!    as a safety net independent of client heartbeats. Connectivity is
-//!    detected from socket close, not from TTL expiry.
-//! 6. **Disconnect** (every exit path): delete the presence key, leave any
-//!    voice channel with one `DELETE ... RETURNING` (then publishes each
-//!    affected channel's `VoiceState` snapshot), fan out `Presence{online:false}` to the same
-//!    friends+co-members audience. The REST session survives disconnect.
+//!    `Heartbeat` to start receiving the new channel's events: it recomputes
+//!    the topic set. Losing access needs no client action, see
+//!    [`Control::ChannelsRevoked`].
+//! 5. **Liveness**: the server pings every [`Timing::tick`] and closes a
+//!    connection it has not heard from (any frame counts, pongs included) for
+//!    [`Timing::idle_timeout`]. The same tick refreshes presence and re-checks
+//!    the session, which also slides the session's TTL while connected.
+//! 6. **Disconnect** (every exit path): give up presence if this connection
+//!    still holds it (then fan out `Presence{online:false}`), leave the Calls
+//!    this connection joined, publish their `VoiceState`. The REST session
+//!    survives.
 //!
-//! # v1 limitations (documented contract)
+//! # One live connection per account
 //!
-//! - One live connection per account: a second concurrent connection gets
-//!   its own socket but shares the single presence key, so the first
-//!   disconnect marks the account offline while the second socket lives.
-//! - `Typing` readability is answered from the connection's cached channel
-//!   set (refreshed on every resync) with a DB fallback for channels not
-//!   yet in the cache; membership revoked between resyncs can therefore
-//!   still emit `Typing` until the next heartbeat.
-//! - A topic with readers on several workers is subscribed once per such
-//!   worker (at most `WS_EVENT_WORKERS` Redis-side copies, constant — not
-//!   one per connection); per-connection event ordering is unaffected
-//!   (every topic a connection reads rides that connection's home
-//!   worker's single Redis stream).
+//! Every connection has a random id. The newest one stores its id in
+//! `presence:{account}` (EX 90s) and announces it with
+//! [`Control::Connected`]; older ones close. Presence is refreshed and removed
+//! only by the connection whose id it holds, and voice participations carry
+//! the id of the connection that joined, so however late an old connection
+//! goes away it cannot take its successor's state along (ADR-0007).
+//!
+//! When a session ends, by logout or a newer sign-in, its connection is closed
+//! with [`CLOSE_SESSION_ENDED`]. [`Control`] messages travel over Redis, so
+//! all of this holds across server processes; the tick covers a message that
+//! got lost.
+//!
+//! # Limits
+//!
+//! Frames over [`MAX_CLIENT_FRAME`] are answered with an `Error` (only
+//! [`HARD_FRAME_LIMIT`] ends the connection), at most [`MAX_ACK_IDS`] mailbox
+//! items are acknowledged at a time, and a client sending faster than
+//! [`FRAMES_PER_SEC`] after a burst of [`FRAME_BURST`] is read more slowly.
 //!
 //! # Schema (S1's migration, landed)
 //!
@@ -80,56 +91,95 @@
 //! - `voice_participants(channel_id, account_id)`
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::body::Bytes;
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use axum::http::header::AUTHORIZATION;
 use axum::response::Response;
 use axum::routing::get;
-use futures_util::stream::SplitSink;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use redis::aio::ConnectionManager;
 use sqlx::{PgPool, Row};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::time::Instant;
 
 use bysyc_common::PROTOCOL_VERSION;
 use bysyc_common::protocol::{
-    AccountBrief, AccountInfo, ChannelInfo, ChannelKind, DmChannel, ErrorCode, GuildInfo,
-    MailboxItem, WsClientBody, WsClientMsg, WsServerBody, WsServerMsg, decode_ws_client_msg,
+    AccountBrief, AccountInfo, CLOSE_SESSION_ENDED, ChannelInfo, ChannelKind, DmChannel, ErrorCode,
+    GuildInfo, WsClientBody, WsClientMsg, WsServerBody, WsServerMsg, decode_ws_client_msg,
     encode_ws_server_msg,
 };
 
 use crate::db::AppState;
 use crate::error::ApiError;
+use crate::events::{Control, control_publish};
+use crate::session;
 
 /// Presence key TTL in seconds; refreshed by client heartbeats and by the
-/// server-side tick below.
+/// server-side tick.
 const PRESENCE_TTL_SECS: u64 = 90;
-/// Safety-net presence refresh cadence while the socket is open.
-const TICK_INTERVAL: Duration = Duration::from_secs(30);
 /// Outgoing frame queue depth per connection before backpressure kicks in.
 const OUT_QUEUE_DEPTH: usize = 256;
-/// Broadcast ring size for the shared event bus; also the per-connection
-/// lag allowance before events start being skipped.
+/// Broadcast ring size for the shared event bus; also how far a connection
+/// may lag before it is closed.
 const EVENT_BUS_CAPACITY: usize = 1024;
-/// Worker command queue depth per subscriber worker. Workers drain commands
-/// even while reconnecting, so a deep queue only matters for Redis outages.
-const WORKER_CMD_QUEUE: usize = 256;
-/// How long teardown waits for the forwarder to release its bus topics
-/// before aborting it (a wedged writer could otherwise stall it mid-send).
-const FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long opening a connection waits for Redis to confirm its topics.
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one frame may take to leave for the client.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a closing connection waits for the client's side of the closing
+/// handshake; dropping the socket earlier could lose the close code.
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// Largest client frame that is processed: a sealed call signal at the
+/// ciphertext cap plus its envelope fits.
+const MAX_CLIENT_FRAME: usize = 128 * 1024;
+/// Largest client frame that is received at all.
+const HARD_FRAME_LIMIT: usize = 512 * 1024;
+/// Most mailbox ids in one `AckMailbox`.
+const MAX_ACK_IDS: usize = 1024;
+/// Client frames read back to back before pacing sets in: enough for the
+/// signaling burst of joining a full Call.
+const FRAME_BURST: u32 = 100;
+/// Client frames read per second after that.
+const FRAMES_PER_SEC: u32 = 20;
+
+/// Liveness intervals of the gateway.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// Cadence of the server's ping, presence refresh and session check.
+    pub tick: Duration,
+    /// Silence after which a connection counts as dead.
+    pub idle_timeout: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(75),
+        }
+    }
+}
 
 pub fn router() -> axum::Router<AppState> {
     axum::Router::new().route("/ws", get(ws_upgrade))
 }
 
-/// GET /ws?token=<session>&protocol=<version> — validate before upgrading
-/// so failures land in the documented REST error envelope, then hand the
-/// socket to the connection task.
+/// GET /ws?protocol=<version>, with the session token as a bearer header or
+/// `token=` in the query — validate before upgrading so failures land in the
+/// documented REST error envelope, then hand the socket to the connection
+/// task.
 async fn ws_upgrade(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let offered = params
@@ -148,22 +198,24 @@ async fn ws_upgrade(
         ));
     }
 
-    let token = params
-        .get("token")
-        .ok_or_else(|| ApiError::unauthorized("missing session token"))?;
-    let account_id = crate::session::validate(&state.redis, token).await?;
+    let token = match headers.get(AUTHORIZATION) {
+        Some(value) => session::bearer_token(Some(value))?,
+        None => params
+            .get("token")
+            .ok_or_else(|| ApiError::unauthorized("missing session token"))?
+            .clone(),
+    };
+    let session = session::session_id(&token);
+    let account_id = session::validate_id(&state.redis, &session).await?;
 
     Ok(ws
+        .max_message_size(HARD_FRAME_LIMIT)
+        .max_frame_size(HARD_FRAME_LIMIT)
         .on_failed_upgrade(move |e| {
             tracing::warn!(account_id, "websocket upgrade failed: {e}");
         })
         .on_upgrade(move |socket| async move {
-            if let Err(e) = run_connected(&state, socket, account_id).await {
-                tracing::warn!(account_id, "gateway error: {}", e.message);
-            }
-            // Every exit path — normal close, error, panic-free failure —
-            // unwinds presence, voice participation, and offline fan-out.
-            disconnect_cleanup(&state, account_id).await;
+            run_connection(&state, socket, Conn::new(account_id, session)).await;
         }))
 }
 
@@ -171,40 +223,58 @@ async fn ws_upgrade(
 // Shared event bus (replaces one Redis pub/sub connection per connection)
 // ---------------------------------------------------------------------------
 
-/// One gateway event as the workers forward it: the Redis topic it was
-/// published to plus the already-encoded binary `WsMessage` frame. The
-/// payload arrives from [`crate::events`] as a JSON `WsServerMsg`; the
-/// worker transcodes it once (see [`event_frame`]) so every connection homed
-/// there shares the same frame bytes — the forwarder never re-encodes.
-/// `Arc` on the topic and on the event itself keeps broadcast fan-out to
-/// refcount bumps (the frame clones as a `Bytes` refcount bump).
-struct BusEvent {
-    topic: Arc<str>,
-    frame: WsMessage,
+/// What the workers put on their rings.
+#[derive(Debug)]
+enum BusEvent {
+    /// An event for clients: the Redis topic it was published to plus the
+    /// already-encoded binary frame. The payload arrives from
+    /// [`crate::events`] as a JSON `WsServerMsg`; the worker transcodes it
+    /// once so every connection homed there shares the same frame bytes.
+    Push {
+        topic: Arc<str>,
+        frame: WsMessage,
+        /// The item's id when this is a `MailboxAppend` (see [`Mailbox`]).
+        mailbox_item: Option<i64>,
+    },
+    /// An instruction to the connections holding this `ctl:` topic.
+    Control { topic: Arc<str>, control: Control },
+    /// The worker's Redis connection broke: anything may have been missed.
+    Gap,
 }
 
-/// Transcode one Redis pub/sub payload — the JSON `WsServerMsg` published by
-/// [`crate::events`] — into the gateway's binary MessagePack frame.
-/// Returns `None` (and logs) for a payload that does not parse: only this
-/// process's publishers write these topics, so that is a bug, not a client
-/// error.
-fn event_frame(payload: &str) -> Option<WsMessage> {
-    match serde_json::from_str::<WsServerMsg>(payload) {
-        Ok(msg) => Some(WsMessage::Binary(encode_ws_server_msg(&msg).into())),
-        Err(e) => {
-            tracing::warn!("ignoring undecodable pub/sub payload: {e}");
-            None
-        }
-    }
+/// Interpret one Redis pub/sub payload. Returns `None` (and logs) for one
+/// that does not parse: only this server's publishers write these topics, so
+/// that is a bug, not a client error.
+fn bus_event(topic: &str, payload: &str) -> Option<BusEvent> {
+    let parsed = if topic.starts_with("ctl:") {
+        serde_json::from_str(payload).map(|control| BusEvent::Control {
+            topic: topic.into(),
+            control,
+        })
+    } else {
+        serde_json::from_str::<WsServerMsg>(payload).map(|msg| BusEvent::Push {
+            topic: topic.into(),
+            mailbox_item: match &msg.body {
+                WsServerBody::MailboxAppend(item) => Some(item.id),
+                _ => None,
+            },
+            frame: frame_msg(msg),
+        })
+    };
+    parsed
+        .inspect_err(|e| tracing::warn!("ignoring undecodable pub/sub payload: {e}"))
+        .ok()
 }
 
 /// Topic-management command from the registry to one subscriber worker.
 #[derive(Debug)]
 enum WorkerCmd {
-    /// The topic gained its first interested connection on this worker.
-    Add(Arc<str>),
-    /// The topic lost its last interested connection on this worker.
-    Remove(Arc<str>),
+    /// These topics gained their first interested connection on this worker.
+    Add(Vec<Arc<str>>),
+    /// These topics lost their last interested connection on this worker.
+    Remove(Vec<Arc<str>>),
+    /// Answer once every command queued before this one is in effect.
+    Sync(oneshot::Sender<()>),
 }
 
 /// The process-wide fan-out point between Redis pub/sub and every live
@@ -213,22 +283,24 @@ enum WorkerCmd {
 /// connection holding the union of its homed connections' topics and feeds
 /// its own broadcast ring. Because every topic a connection cares about
 /// rides that single Redis connection, the connection observes events in
-/// Redis publish order — the per-connection ordering the old
-/// one-subscriber-per-connection design gave, which clients rely on (e.g. a
-/// Megolm session share published to `acct:{id}` must arrive before the
-/// message it unlocks on `chan:{id}`).
+/// Redis publish order, which clients rely on (e.g. a Megolm session share
+/// published to `acct:{id}` must arrive before the message it unlocks on
+/// `chan:{id}`).
 struct EventBus {
     /// Per worker: command channel + that worker's broadcast ring.
     workers: Vec<WorkerHandle>,
     /// Per worker: live topic -> holder count (connections homed there).
-    /// Guarded by the bus's tokio Mutex; every operation is a HashMap
-    /// touch plus (rarely) queueing a worker command.
+    /// Commands are queued while this is locked, so a worker sees them in the
+    /// order the counts changed.
     registry: Mutex<Vec<HashMap<Arc<str>, usize>>>,
-    next_worker: std::sync::atomic::AtomicUsize,
+    next_worker: AtomicUsize,
+    timing: Timing,
 }
 
 struct WorkerHandle {
-    cmd_tx: mpsc::Sender<WorkerCmd>,
+    /// Unbounded so queueing never waits; what can pile up during a Redis
+    /// outage is bounded by the connections opening and closing.
+    cmd_tx: mpsc::UnboundedSender<WorkerCmd>,
     events: broadcast::Sender<Arc<BusEvent>>,
 }
 
@@ -240,10 +312,15 @@ static EVENT_BUS: OnceLock<EventBus> = OnceLock::new();
 /// Start `workers` shared subscriber workers and install the process-wide
 /// bus. No-op if called twice.
 pub fn start_event_bus(redis_url: &str, workers: usize) {
+    start_event_bus_with(redis_url, workers, Timing::default());
+}
+
+/// [`start_event_bus`] with explicit liveness intervals.
+pub fn start_event_bus_with(redis_url: &str, workers: usize, timing: Timing) {
     if EVENT_BUS.get().is_some() {
         return;
     }
-    let (bus, worker_rxs) = EventBus::with_workers(workers);
+    let (bus, worker_rxs) = EventBus::with_workers(workers, timing);
     for (id, cmd_rx) in worker_rxs.into_iter().enumerate() {
         let ring = bus.workers[id].events.clone();
         tokio::spawn(run_event_worker(redis_url.to_owned(), id, cmd_rx, ring));
@@ -251,17 +328,16 @@ pub fn start_event_bus(redis_url: &str, workers: usize) {
     let _ = EVENT_BUS.set(bus);
 }
 
-fn event_bus() -> Option<&'static EventBus> {
-    EVENT_BUS.get()
-}
-
 impl EventBus {
-    fn with_workers(workers: usize) -> (Self, Vec<mpsc::Receiver<WorkerCmd>>) {
+    fn with_workers(
+        workers: usize,
+        timing: Timing,
+    ) -> (Self, Vec<mpsc::UnboundedReceiver<WorkerCmd>>) {
         let mut handles = Vec::with_capacity(workers);
         let mut worker_rxs = Vec::with_capacity(workers);
         let mut registry = Vec::with_capacity(workers);
         for _ in 0..workers.max(1) {
-            let (cmd_tx, cmd_rx) = mpsc::channel(WORKER_CMD_QUEUE);
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let (events, _) = broadcast::channel(EVENT_BUS_CAPACITY);
             handles.push(WorkerHandle { cmd_tx, events });
             worker_rxs.push(cmd_rx);
@@ -271,7 +347,8 @@ impl EventBus {
             Self {
                 workers: handles,
                 registry: Mutex::new(registry),
-                next_worker: std::sync::atomic::AtomicUsize::new(0),
+                next_worker: AtomicUsize::new(0),
+                timing,
             },
             worker_rxs,
         )
@@ -279,24 +356,22 @@ impl EventBus {
 
     /// Home worker for a new connection (round-robin).
     fn assign(&self) -> usize {
-        let n = self.workers.len();
-        self.next_worker
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % n
+        self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len()
     }
 
-    /// This connection's view of its home worker's stream; filtering by
-    /// topic is the forwarder's job (it owns the topic set).
-    fn events(&self, worker: usize) -> broadcast::Receiver<Arc<BusEvent>> {
-        self.workers[worker].events.subscribe()
+    /// Queue a command for `worker`. Only fails if the worker task is gone;
+    /// workers outlive every connection by design.
+    fn command(&self, worker: usize, cmd: WorkerCmd) {
+        if let Err(e) = self.workers[worker].cmd_tx.send(cmd) {
+            tracing::error!("event worker command dropped: {e}");
+        }
     }
 
     /// Move one connection homed at `worker` from `current` topics to
     /// `desired`: the worker's first holder of a topic subscribes it on its
     /// Redis connection, its last holder out unsubscribes. An unchanged set
-    /// is a no-op (digest short-circuit). `current` is updated to
-    /// `desired` on completion.
-    async fn set_topics(
+    /// is a no-op. `current` is updated to `desired`.
+    fn set_topics(
         &self,
         worker: usize,
         current: &mut HashSet<Arc<str>>,
@@ -305,49 +380,88 @@ impl EventBus {
         if *current == desired {
             return;
         }
-        let mut cmds: Vec<WorkerCmd> = Vec::new();
-        {
-            let mut registry = self.registry.lock().await;
-            let topics = &mut registry[worker];
-            for topic in desired.difference(&*current) {
-                let holders = topics.entry(Arc::clone(topic)).or_insert(0);
-                *holders += 1;
-                if *holders == 1 {
-                    cmds.push(WorkerCmd::Add(Arc::clone(topic)));
-                }
+        let mut add = Vec::new();
+        let mut remove = Vec::new();
+        let mut registry = lock(&self.registry);
+        let topics = &mut registry[worker];
+        for topic in desired.difference(current) {
+            let holders = topics.entry(Arc::clone(topic)).or_insert(0);
+            *holders += 1;
+            if *holders == 1 {
+                add.push(Arc::clone(topic));
             }
-            for topic in current.difference(&desired) {
-                if let Some(holders) = topics.get_mut(topic) {
-                    *holders -= 1;
-                    if *holders == 0 {
-                        topics.remove(topic);
-                        cmds.push(WorkerCmd::Remove(Arc::clone(topic)));
-                    }
+        }
+        for topic in current.difference(&desired) {
+            if let Some(holders) = topics.get_mut(topic) {
+                *holders -= 1;
+                if *holders == 0 {
+                    topics.remove(topic);
+                    remove.push(Arc::clone(topic));
                 }
             }
         }
-        let cmd_tx = self.workers[worker].cmd_tx.clone();
-        for cmd in cmds {
-            // Only fails if the worker task is gone; workers never exit on
-            // their own (they outlive every connection by design).
-            if let Err(e) = cmd_tx.send(cmd).await {
-                tracing::error!("event worker command dropped: {e}");
-            }
+        if !add.is_empty() {
+            self.command(worker, WorkerCmd::Add(add));
         }
+        if !remove.is_empty() {
+            self.command(worker, WorkerCmd::Remove(remove));
+        }
+        drop(registry);
         *current = desired;
     }
 }
 
+/// One connection's share of the bus: its view of the home worker's ring and
+/// the topics it holds there, released on drop.
+struct Subscription {
+    bus: &'static EventBus,
+    home: usize,
+    events: broadcast::Receiver<Arc<BusEvent>>,
+    topics: HashSet<Arc<str>>,
+}
+
+impl Subscription {
+    fn new(bus: &'static EventBus) -> Self {
+        let home = bus.assign();
+        Self {
+            bus,
+            home,
+            events: bus.workers[home].events.subscribe(),
+            topics: HashSet::new(),
+        }
+    }
+
+    fn set(&mut self, desired: HashSet<Arc<str>>) {
+        self.bus.set_topics(self.home, &mut self.topics, desired);
+    }
+
+    /// Wait until Redis confirmed every topic set so far: events published
+    /// after this returns reach [`Self::events`].
+    async fn confirmed(&self) -> Result<(), ApiError> {
+        let (done, confirmed) = oneshot::channel();
+        self.bus.command(self.home, WorkerCmd::Sync(done));
+        match tokio::time::timeout(SUBSCRIBE_TIMEOUT, confirmed).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(ApiError::internal("event subscription not confirmed")),
+        }
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.set(HashSet::new());
+    }
+}
+
 /// One shared Redis pub/sub connection holding the union of the topics its
-/// homed connections care about. Mirrors the old per-connection
-/// subscriber's resilience: reconnects with backoff and re-establishes its
-/// whole held set, keeps accepting topic commands while disconnected (they
-/// apply on reconnect), and forwards every received payload into its
-/// broadcast ring verbatim.
+/// homed connections care about. Reconnects with backoff and re-establishes
+/// its whole held set; commands queued meanwhile apply once connected. Every
+/// received payload goes into its broadcast ring, and so does a
+/// [`BusEvent::Gap`] whenever an established connection is lost.
 async fn run_event_worker(
     redis_url: String,
     id: usize,
-    mut cmd_rx: mpsc::Receiver<WorkerCmd>,
+    mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
     bus_tx: broadcast::Sender<Arc<BusEvent>>,
 ) {
     let client = match redis::Client::open(redis_url.as_str()) {
@@ -361,7 +475,15 @@ async fn run_event_worker(
     let mut held: HashSet<Arc<str>> = HashSet::new();
     let mut backoff = Duration::from_secs(1);
     loop {
-        let mut pubsub = match client.get_async_pubsub().await {
+        // Connect and (re)establish this worker's entire held set.
+        let connected = async {
+            let mut pubsub = client.get_async_pubsub().await?;
+            if !held.is_empty() {
+                pubsub.subscribe(names(&held)).await?;
+            }
+            Ok::<_, redis::RedisError>(pubsub)
+        };
+        let mut pubsub = match connected.await {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(id, "pub/sub connect failed, retrying in {backoff:?}: {e}");
@@ -371,15 +493,6 @@ async fn run_event_worker(
             }
         };
         backoff = Duration::from_secs(1);
-
-        // (Re)establish this worker's entire held set after a (re)connect.
-        if !held.is_empty() {
-            let all: Vec<&str> = held.iter().map(|t| t.as_ref()).collect();
-            if let Err(e) = pubsub.subscribe(all).await {
-                tracing::warn!(id, "pub/sub resubscribe failed: {e}");
-                continue;
-            }
-        }
 
         loop {
             // The message stream mutably borrows `pubsub` (and is not
@@ -393,31 +506,35 @@ async fn run_event_worker(
             };
             drop(messages);
             match step {
-                Step::Cmd(Some(WorkerCmd::Add(topic))) => {
+                Step::Cmd(Some(WorkerCmd::Add(topics))) => {
                     // Record intent first so a failed subscribe is healed
                     // by the reconnect's full resubscribe.
-                    held.insert(Arc::clone(&topic));
-                    if let Err(e) = pubsub.subscribe(topic.as_ref()).await {
+                    held.extend(topics.iter().cloned());
+                    if let Err(e) = pubsub.subscribe(names(&topics)).await {
                         tracing::warn!(id, "pub/sub subscribe failed, reconnecting: {e}");
                         break;
                     }
                 }
-                Step::Cmd(Some(WorkerCmd::Remove(topic))) => {
-                    held.remove(&topic);
-                    if let Err(e) = pubsub.unsubscribe(topic.as_ref()).await {
+                Step::Cmd(Some(WorkerCmd::Remove(topics))) => {
+                    for topic in &topics {
+                        held.remove(topic);
+                    }
+                    if let Err(e) = pubsub.unsubscribe(names(&topics)).await {
                         tracing::warn!(id, "pub/sub unsubscribe failed, reconnecting: {e}");
                         break;
                     }
                 }
+                Step::Cmd(Some(WorkerCmd::Sync(done))) => {
+                    let _ = done.send(()); // the connection may have given up
+                }
                 Step::Cmd(None) => return, // bus is gone: process shutdown
                 Step::Msg(Some(m)) => {
-                    let topic = Arc::from(m.get_channel_name());
                     if let Ok(payload) = m.get_payload::<String>()
-                        && let Some(frame) = event_frame(&payload)
+                        && let Some(event) = bus_event(m.get_channel_name(), &payload)
                     {
                         // A send error just means no live receivers right
                         // now — the publish already happened, move on.
-                        let _ = bus_tx.send(Arc::new(BusEvent { topic, frame }));
+                        let _ = bus_tx.send(Arc::new(event));
                     }
                 }
                 Step::Msg(None) => {
@@ -426,7 +543,13 @@ async fn run_event_worker(
                 }
             }
         }
+        let _ = bus_tx.send(Arc::new(BusEvent::Gap));
     }
+}
+
+/// Topic names as a Redis command argument.
+fn names<'a>(topics: impl IntoIterator<Item = &'a Arc<str>>) -> Vec<&'a str> {
+    topics.into_iter().map(|t| t.as_ref()).collect()
 }
 
 /// One resolved event of the worker loop (avoids borrowing `pubsub` inside
@@ -436,120 +559,262 @@ enum Step {
     Msg(Option<redis::Msg>),
 }
 
-/// Per-connection pump between its home worker's broadcast ring and the
-/// writer task: owns this connection's refcounted share of the worker's
-/// topics, filters the ring down to them, and forwards payloads verbatim.
-/// Exits — releasing every held topic — when the connection loop drops
-/// `sub_tx` or the writer goes away.
-async fn run_bus_forwarder(
-    bus: &'static EventBus,
-    home: usize,
-    mut sub_rx: mpsc::Receiver<HashSet<Arc<str>>>,
-    out_tx: mpsc::Sender<WsMessage>,
-) {
-    let mut events = bus.events(home);
-    let mut held: HashSet<Arc<str>> = HashSet::new();
-    loop {
-        tokio::select! {
-            desired = sub_rx.recv() => match desired {
-                Some(desired) => bus.set_topics(home, &mut held, desired).await,
-                None => {
-                    bus.set_topics(home, &mut held, HashSet::new()).await;
-                    return;
-                }
-            },
-            event = events.recv() => match event {
-                Ok(event) => {
-                    if held.contains(event.topic.as_ref())
-                        && out_tx.send(event.frame.clone()).await.is_err()
-                    {
-                        bus.set_topics(home, &mut held, HashSet::new()).await;
-                        return; // writer gone -> connection over
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    // Drop-if-lagging is the bus policy: a connection this
-                    // far behind catches up via `GET /channels/{id}/messages`.
-                    tracing::debug!("gateway event bus lagged, skipped {skipped} events");
-                }
-                Err(broadcast::error::RecvError::Closed) => return,
-            },
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Connection body
 // ---------------------------------------------------------------------------
 
-/// Per-connection gateway state: the channel set behind both the
-/// subscription topics and the `Typing` fast path. Everything here is
-/// derived; the DB stays the source of truth at every resync.
-struct ConnState {
+/// What the tasks of one gateway connection share.
+struct Conn {
     me: i64,
-    /// Channels `me` could read as of the last successful resync (`None`
-    /// until then — `Typing` falls back to the DB check).
-    channels: Option<HashSet<i64>>,
+    /// Random id of this connection (see "One live connection per account").
+    id: String,
+    /// Id of the session it was opened with.
+    session: String,
+    mailbox: Mutex<Mailbox>,
+    /// Asks the connection loop to recompute the topic set.
+    resync: Notify,
+    /// How many [`Control::ChannelsRevoked`] this connection has applied. A
+    /// topic set computed before the latest one may still name the revoked
+    /// channels and is discarded.
+    revocations: AtomicU64,
 }
 
-impl ConnState {
-    fn new(me: i64) -> Self {
-        Self { me, channels: None }
+/// Mailbox delivery on this connection. The `mailbox` table is the source of
+/// truth; this only tracks what already went out here.
+#[derive(Default)]
+struct Mailbox {
+    /// Ids sent on this connection and not acknowledged yet.
+    sent: HashSet<i64>,
+    /// More items are waiting in the table than were sent. While set, live
+    /// pushes are held back: those items are in the table too, and arrive in
+    /// order with the next page.
+    backlog: bool,
+}
+
+/// A topic set for the forwarder, with the [`Conn::revocations`] it is based
+/// on.
+struct TopicSet {
+    topics: HashSet<Arc<str>>,
+    revocations: u64,
+}
+
+impl Conn {
+    fn new(me: i64, session: String) -> Self {
+        Self {
+            me,
+            id: hex::encode(rand::random::<[u8; 16]>()),
+            session,
+            mailbox: Mutex::default(),
+            resync: Notify::new(),
+            revocations: AtomicU64::new(0),
+        }
     }
 
-    /// Cached readability answer, or `None` when unknown (no cache yet, or
-    /// no entry for this channel — e.g. joined after the last resync).
-    /// Negative answers are never cached: a channel the DB says we cannot
-    /// read may become readable before the next resync.
-    fn channel_readable(&self, channel: i64) -> Option<bool> {
-        self.channels.as_ref().map(|set| set.contains(&channel))
-    }
-
-    /// Cache a DB-confirmed readable channel so later keystrokes skip the
-    /// DB until the next resync recomputes the whole set.
-    fn remember_readable(&mut self, channel: i64) {
-        self.channels
-            .get_or_insert_with(HashSet::new)
-            .insert(channel);
+    /// Whether a live push of mailbox item `id` should go out now.
+    fn takes_mailbox_push(&self, id: i64) -> bool {
+        let mut mailbox = lock(&self.mailbox);
+        !mailbox.backlog && mailbox.sent.insert(id)
     }
 }
 
-async fn run_connected(state: &AppState, socket: WebSocket, me: i64) -> Result<(), ApiError> {
-    // 0. Sweep stale voice participation. After a server crash/restart,
-    //    voice_participants rows for me survive (the old socket never ran
-    //    disconnect_cleanup), so others still see me in Calls. Clear them
-    //    now and publish the fresh snapshot per affected channel — the
-    //    empty participant list is the clients' "Call ended" signal.
-    //    Best-effort: log on failure and still proceed to presence/Ready.
-    match sqlx::query_scalar::<_, i64>(
-        "DELETE FROM voice_participants WHERE account_id = $1 RETURNING channel_id",
-    )
-    .bind(me)
-    .fetch_all(&state.pg)
-    .await
-    {
-        Ok(channels) => {
-            for channel_id in channels {
-                crate::voice::publish_channel_snapshot(state, channel_id).await;
+/// No code panics while holding these locks, and the state stays usable if
+/// some ever does.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Why a connection ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// The client closed the socket or stopped taking frames.
+    ClientGone,
+    /// Nothing heard for [`Timing::idle_timeout`].
+    Idle,
+    /// The session behind it ended.
+    SessionEnded,
+    /// The account opened a newer connection.
+    Replaced,
+    /// Events were missed; the client has to start over from `Ready`.
+    Behind,
+    /// The connection could not be set up.
+    Failed,
+}
+
+impl End {
+    fn close_frame(self) -> CloseFrame {
+        let (code, reason) = match self {
+            End::ClientGone => (1000, ""),
+            End::Idle => (1001, "idle"),
+            End::SessionEnded => (CLOSE_SESSION_ENDED, "session ended"),
+            End::Replaced => (1000, "replaced by a newer connection"),
+            End::Behind => (1013, "events missed, reconnect"),
+            End::Failed => (1011, "could not open the gateway connection"),
+        };
+        CloseFrame {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+async fn run_connection(state: &AppState, socket: WebSocket, conn: Conn) {
+    let conn = Arc::new(conn);
+    let me = conn.me;
+    let (sink, mut stream) = socket.split();
+    let (out, out_rx) = mpsc::channel::<WsMessage>(OUT_QUEUE_DEPTH);
+    let (close, close_rx) = oneshot::channel();
+    let mut writer = tokio::spawn(write_loop(sink, out_rx, close_rx));
+
+    let mut end = serve(state, &conn, &mut stream, &out).await;
+    // A newer sign-in replaces the connection and ends the session; whichever
+    // notice came first, the client must learn about the session.
+    if end == End::Replaced && session_ended(state, &conn).await {
+        end = End::SessionEnded;
+    }
+    tracing::debug!(me, "gateway connection ends: {end:?}");
+
+    // Tell the client first, then undo what the connection set up: neither
+    // waits for a client that no longer responds.
+    let _ = close.send(end.close_frame());
+    disconnect_cleanup(state, &conn).await;
+    let handshake = async {
+        let _ = (&mut writer).await;
+        while let Some(Ok(_)) = stream.next().await {}
+    };
+    if tokio::time::timeout(CLOSE_GRACE, handshake).await.is_err() {
+        writer.abort();
+    }
+}
+
+/// Open the connection and run it until it ends.
+async fn serve(
+    state: &AppState,
+    conn: &Arc<Conn>,
+    stream: &mut SplitStream<WebSocket>,
+    out: &mpsc::Sender<WsMessage>,
+) -> End {
+    let me = conn.me;
+    let Some(bus) = EVENT_BUS.get() else {
+        tracing::error!("event bus not started (start_event_bus must run before serving)");
+        return End::Failed;
+    };
+    let subscription = match open(state, bus, conn, out).await {
+        Ok(subscription) => subscription,
+        Err(e) if e.code == ErrorCode::Unauthorized => return End::SessionEnded,
+        Err(e) => {
+            tracing::warn!(me, "gateway connection failed to open: {}", e.message);
+            return End::Failed;
+        }
+    };
+    let (topics, topics_rx) = mpsc::channel(4);
+    let mut forwarder = tokio::spawn(forward_events(
+        subscription,
+        topics_rx,
+        Arc::clone(conn),
+        out.clone(),
+    ));
+
+    let Timing { tick, idle_timeout } = bus.timing;
+    let mut ticker = tokio::time::interval_at(Instant::now() + tick, tick);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_heard = Instant::now();
+    let mut pace = Pace::new(Instant::now());
+    let end = loop {
+        let next_frame = async {
+            tokio::time::sleep_until(pace.next_frame_at()).await;
+            stream.next().await
+        };
+        tokio::select! {
+            ended = &mut forwarder => break ended.unwrap_or(End::Behind),
+            _ = out.closed() => break End::ClientGone,
+            _ = tokio::time::sleep_until(last_heard + idle_timeout) => break End::Idle,
+            _ = conn.resync.notified() => resync(state, conn, &topics).await,
+            _ = ticker.tick() => {
+                // A full queue has frames to probe the client with already.
+                let _ = out.try_send(WsMessage::Ping(Bytes::new()));
+                if session_ended(state, conn).await {
+                    break End::SessionEnded;
+                }
+                if !still_live(state, conn).await {
+                    break End::Replaced;
+                }
+            }
+            frame = next_frame => {
+                let now = Instant::now();
+                last_heard = now;
+                pace.frame_read(now);
+                match frame {
+                    Some(Ok(WsMessage::Binary(data))) => {
+                        if !handle_frame(state, conn, &topics, out, &data).await {
+                            break End::Replaced;
+                        }
+                    }
+                    Some(Ok(WsMessage::Text(_))) => send_error(
+                        out,
+                        None,
+                        ErrorCode::InvalidRequest,
+                        "the gateway takes binary MessagePack frames",
+                    ),
+                    // Pings are answered by axum itself.
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                    Some(Ok(WsMessage::Close(_))) | None => break End::ClientGone,
+                    Some(Err(e)) => {
+                        tracing::debug!(me, "socket read error: {e}");
+                        break End::ClientGone;
+                    }
+                }
             }
         }
-        Err(e) => tracing::warn!(me, "stale voice participant sweep failed: {e:#}"),
-    }
+    };
+    forwarder.abort(); // releases its bus topics
+    end
+}
 
-    // 1. Presence on + fan-out (best effort: a Redis hiccup must not kill
-    //    an otherwise healthy connection).
-    if let Err(e) = set_presence(&state.redis, me).await {
-        tracing::warn!(me, "presence set failed: {e}");
-    }
+/// Bring a connection up and queue `Ready` (see the module docs for why the
+/// steps come in this order). The returned subscription has buffered
+/// everything published since it was confirmed.
+async fn open(
+    state: &AppState,
+    bus: &'static EventBus,
+    conn: &Conn,
+    out: &mpsc::Sender<WsMessage>,
+) -> Result<Subscription, ApiError> {
+    let me = conn.me;
+    let mut subscription = Subscription::new(bus);
+    let mut channels = my_channels(&state.pg, me).await?;
+    subscription.set(topic_names(me, &channels));
+    subscription.confirmed().await?;
+
+    // Had the session ended before the subscription was in place, its notice
+    // went unheard.
+    session::validate_id(&state.redis, &conn.session).await?;
+    claim_presence(state, conn).await?;
+    crate::voice::sweep_stale(state, me, &conn.id).await?;
     fan_out_presence(state, me, true).await?;
 
-    // 2. Snapshot (drains the mailbox; rows are only deleted on ack).
-    let ready = ready_snapshot(state, me).await?;
-
-    // 3. Plumbing. `Ready` is queued before anything else can push, and a
-    //    single writer drains the mpsc, so it is always the first frame.
-    let (out_tx, out_rx) = mpsc::channel::<WsMessage>(OUT_QUEUE_DEPTH);
-    out_tx
+    let ready = loop {
+        let ready = ready_snapshot(state, me).await?;
+        let in_snapshot: HashSet<i64> = ready
+            .guilds
+            .iter()
+            .flat_map(|g| g.channels.iter().map(|c| c.id))
+            .chain(ready.dm_channels.iter().map(|d| d.channel.id))
+            .collect();
+        if in_snapshot.is_subset(&channels) {
+            break ready;
+        }
+        // A channel appeared since we subscribed: cover it and look again.
+        channels = in_snapshot;
+        subscription.set(topic_names(me, &channels));
+        subscription.confirmed().await?;
+    };
+    *lock(&conn.mailbox) = Mailbox {
+        sent: ready.mailbox.iter().map(|item| item.id).collect(),
+        backlog: ready.mailbox_backlog,
+    };
+    let _ = out
         .send(frame_msg(WsServerMsg {
             body: WsServerBody::Ready {
                 account: ready.account,
@@ -561,116 +826,126 @@ async fn run_connected(state: &AppState, socket: WebSocket, me: i64) -> Result<(
                 mailbox: ready.mailbox,
             },
         }))
-        .await
-        .expect("writer not yet spawned; queue cannot be closed");
+        .await;
+    Ok(subscription)
+}
 
-    let Some(bus) = event_bus() else {
-        return Err(ApiError::internal(
-            "event bus not started (start_event_bus must run in main before serving)",
-        ));
-    };
-    let (sub_tx, sub_rx) = mpsc::channel::<HashSet<Arc<str>>>(4);
-    let home = bus.assign();
-    let mut forwarder = tokio::spawn(run_bus_forwarder(bus, home, sub_rx, out_tx.clone()));
-    let mut conn = ConnState::new(me);
-    resync_now(state, &mut conn, &sub_tx).await;
-
-    let (sink, mut stream) = socket.split();
-    let writer = tokio::spawn(write_loop(sink, out_rx));
-
-    // 4. Main loop: socket reader and the presence safety tick.
-    let mut ticker = tokio::time::interval(TICK_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let out = out_tx.clone();
+/// Per-connection pump between its home worker's broadcast ring and the
+/// writer task: filters the ring down to this connection's topics, forwards
+/// client events verbatim and acts on [`Control`] messages.
+async fn forward_events(
+    mut subscription: Subscription,
+    mut topics_rx: mpsc::Receiver<TopicSet>,
+    conn: Arc<Conn>,
+    out: mpsc::Sender<WsMessage>,
+) -> End {
+    // Set once our own `Connected` comes by. One seen before that is from a
+    // connection we replaced, one after it from the connection replacing us.
+    let mut announced = false;
     loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                if let Err(e) = set_presence(&state.redis, me).await {
-                    tracing::warn!(me, "presence refresh failed: {e}");
+        let event = tokio::select! {
+            set = topics_rx.recv() => match set {
+                Some(set) => {
+                    if set.revocations == conn.revocations.load(Ordering::SeqCst) {
+                        subscription.set(set.topics);
+                    }
+                    continue;
+                }
+                None => return End::ClientGone,
+            },
+            event = subscription.events.recv() => event,
+        };
+        let Ok(event) = event else {
+            return End::Behind; // lagged the ring
+        };
+        match &*event {
+            BusEvent::Gap => return End::Behind,
+            BusEvent::Push { topic, .. } | BusEvent::Control { topic, .. }
+                if !subscription.topics.contains(topic) => {}
+            BusEvent::Push {
+                frame,
+                mailbox_item,
+                ..
+            } => {
+                let wanted = mailbox_item.is_none_or(|id| conn.takes_mailbox_push(id));
+                if wanted && out.send(frame.clone()).await.is_err() {
+                    return End::ClientGone;
                 }
             }
-            frame = stream.next() => match frame {
-                None => break, // client went away
-                Some(Ok(WsMessage::Binary(data))) => {
-                    let decoded =
-                        decode_ws_client_msg(&data).map_err(|e| format!("malformed message: {e}"));
-                    handle_client_msg(state, &sub_tx, &out, me, decoded, &mut conn).await;
+            BusEvent::Control { control, .. } => match control {
+                Control::SessionEnded { session } if *session == conn.session => {
+                    return End::SessionEnded;
                 }
-                // Pre-v2 clients spoke JSON text frames; the read side still
-                // accepts them (every reply is MessagePack either way).
-                Some(Ok(WsMessage::Text(txt))) => {
-                    let decoded = serde_json::from_str::<WsClientMsg>(txt.as_str())
-                        .map_err(|e| format!("malformed message: {e}"));
-                    handle_client_msg(state, &sub_tx, &out, me, decoded, &mut conn).await;
+                Control::SessionEnded { .. } => {}
+                Control::Connected { conn: id } if *id == conn.id => announced = true,
+                Control::Connected { .. } if announced => return End::Replaced,
+                Control::Connected { .. } => {}
+                Control::ChannelsRevoked { channels } => {
+                    let mut topics = subscription.topics.clone();
+                    for channel in channels {
+                        topics.remove(format!("chan:{channel}").as_str());
+                    }
+                    conn.revocations.fetch_add(1, Ordering::SeqCst);
+                    subscription.set(topics);
+                    conn.resync.notify_one();
                 }
-                Some(Ok(WsMessage::Close(_))) => break,
-                Some(Err(e)) => {
-                    tracing::debug!(me, "socket read error: {e}");
-                    break;
-                }
-                // Pings are answered by axum itself.
-                Some(Ok(_)) => {}
             },
         }
     }
-
-    // 5. Teardown: dropping `sub_tx` tells the forwarder to release its
-    //    bus topics and exit (bounded wait: a wedged writer could otherwise
-    //    stall it mid-send), then let the writer drain and close.
-    drop(sub_tx);
-    drop(out);
-    drop(out_tx);
-    if tokio::time::timeout(FORWARDER_DRAIN_TIMEOUT, &mut forwarder)
-        .await
-        .is_err()
-    {
-        forwarder.abort();
-        tracing::warn!(
-            me,
-            "event forwarder did not drain; its bus topics were leaked"
-        );
-    }
-    let _ = writer.await;
-    Ok(())
 }
 
-/// Undo everything the connection set up: presence key, voice
-/// participation, offline fan-out. The REST session intentionally
-/// survives — only the gateway goes away.
-async fn disconnect_cleanup(state: &AppState, me: i64) {
-    let mut conn = state.redis.clone();
-    if let Err(e) = redis::cmd("DEL")
-        .arg(format!("presence:{me}"))
-        .query_async::<()>(&mut conn)
-        .await
-    {
-        tracing::warn!(me, "presence delete failed: {e}");
+/// Undo everything the connection set up: presence, voice participation,
+/// offline fan-out. The REST session intentionally survives — only the
+/// gateway goes away.
+async fn disconnect_cleanup(state: &AppState, conn: &Conn) {
+    let me = conn.me;
+    if let Err(e) = crate::voice::leave_all(state, me, &conn.id).await {
+        tracing::warn!(me, "voice cleanup failed: {}", e.message);
     }
-
-    // Leave every Call in one statement. An account can be in multiple
-    // voice channels (the PK is (channel_id, account_id)), so the old
-    // per-channel voice::leave loop paid one DELETE + one snapshot SELECT
-    // + one publish per channel. One DELETE ... RETURNING collapses the
-    // deletes; per affected channel we publish the fresh VoiceState
-    // snapshot (the empty list is the "Call ended" signal). Best-effort
-    // publish, like the old leave.
-    match sqlx::query_scalar::<_, i64>(
-        "DELETE FROM voice_participants WHERE account_id = $1 RETURNING channel_id",
-    )
-    .bind(me)
-    .fetch_all(&state.pg)
-    .await
-    {
-        Ok(channels) => {
-            for channel_id in channels {
-                crate::voice::publish_channel_snapshot(state, channel_id).await;
+    match release_presence(&state.redis, conn).await {
+        Ok(true) => {
+            if let Err(e) = fan_out_presence(state, me, false).await {
+                tracing::warn!(me, "offline fan-out failed: {}", e.message);
             }
         }
-        Err(e) => tracing::warn!(me, "voice cleanup query failed: {e:#}"),
+        Ok(false) => {} // a newer connection keeps the account online
+        Err(e) => tracing::warn!(me, "presence release failed: {e}"),
+    }
+}
+
+/// Whether the session behind `conn` is over. A Redis failure is no answer,
+/// so it does not end the connection.
+async fn session_ended(state: &AppState, conn: &Conn) -> bool {
+    match session::validate_id(&state.redis, &conn.session).await {
+        Ok(_) => false,
+        Err(e) => e.code == ErrorCode::Unauthorized,
+    }
+}
+
+/// Paces how fast client frames are read: a token bucket of [`FRAME_BURST`]
+/// frames refilled at [`FRAMES_PER_SEC`]. A flooding client is slowed down by
+/// TCP backpressure; nothing it sent is lost.
+struct Pace {
+    /// When the bucket would be full again if no more frames came.
+    full_at: Instant,
+}
+
+impl Pace {
+    const FRAME_COST: Duration = Duration::from_millis(1000 / FRAMES_PER_SEC as u64);
+
+    fn new(now: Instant) -> Self {
+        Self { full_at: now }
     }
 
-    if let Err(e) = fan_out_presence(state, me, false).await {
-        tracing::warn!(me, "offline fan-out failed: {}", e.message);
+    /// When the next frame may be read (in the past: right away).
+    fn next_frame_at(&self) -> Instant {
+        (self.full_at + Self::FRAME_COST)
+            .checked_sub(Self::FRAME_COST * FRAME_BURST)
+            .unwrap_or(self.full_at)
+    }
+
+    fn frame_read(&mut self, now: Instant) {
+        self.full_at = self.full_at.max(now) + Self::FRAME_COST;
     }
 }
 
@@ -678,19 +953,35 @@ async fn disconnect_cleanup(state: &AppState, me: i64) {
 // Client message handling
 // ---------------------------------------------------------------------------
 
-async fn handle_client_msg(
+/// Act on one binary client frame. False when it turned out that a newer
+/// connection has replaced this one.
+async fn handle_frame(
     state: &AppState,
-    sub_tx: &mpsc::Sender<HashSet<Arc<str>>>,
+    conn: &Conn,
+    topics: &mpsc::Sender<TopicSet>,
     out: &mpsc::Sender<WsMessage>,
-    me: i64,
-    decoded: Result<WsClientMsg, String>,
-    conn: &mut ConnState,
-) {
-    let msg: WsClientMsg = match decoded {
+    data: &[u8],
+) -> bool {
+    let me = conn.me;
+    if data.len() > MAX_CLIENT_FRAME {
+        send_error(
+            out,
+            None,
+            ErrorCode::InvalidRequest,
+            format!("message exceeds {MAX_CLIENT_FRAME} bytes"),
+        );
+        return true;
+    }
+    let msg: WsClientMsg = match decode_ws_client_msg(data) {
         Ok(m) => m,
         Err(e) => {
-            send_error(out, None, ErrorCode::InvalidRequest, e);
-            return;
+            send_error(
+                out,
+                None,
+                ErrorCode::InvalidRequest,
+                format!("malformed message: {e}"),
+            );
+            return true;
         }
     };
 
@@ -698,61 +989,52 @@ async fn handle_client_msg(
         WsClientBody::Heartbeat => {
             // Refresh liveness and re-sync the subscription set: this is
             // the documented sync point after joining a guild / opening a
-            // DM (see module docs). The resync runs immediately — events on
-            // a freshly readable channel start flowing only once its topic
-            // is subscribed, so a deferred sync would drop them.
-            if let Err(e) = set_presence(&state.redis, me).await {
-                tracing::warn!(me, "presence refresh failed: {e}");
+            // DM (see module docs). It also moves a mailbox backlog along
+            // for a client that has nothing to acknowledge.
+            if !still_live(state, conn).await {
+                return false;
             }
-            resync_now(state, conn, sub_tx).await;
+            resync(state, conn, topics).await;
+            deliver_backlog(state, conn, out).await;
         }
         WsClientBody::Typing { channel_id } => {
-            // Fast path: the connection's channel set (recomputed at
-            // connect, every heartbeat resync, and voice joins) already
-            // proves readability. Only unknown channels pay a DB check —
-            // typically a join that has not seen its first post-join
-            // heartbeat yet, and a confirmed read is cached back so the
-            // rest of the burst is free.
-            let allowed = match conn.channel_readable(channel_id) {
-                Some(true) => true,
-                _ => match crate::messages::can_read(&state.pg, me, channel_id).await {
-                    Ok(false) => false,
-                    Ok(true) => {
-                        conn.remember_readable(channel_id);
-                        true
-                    }
-                    Err(e) => {
-                        tracing::error!(me, "typing membership check failed: {e:#}");
-                        send_error(out, Some(msg.id), ErrorCode::Internal, "database error");
-                        return;
-                    }
-                },
-            };
-            if allowed {
-                if let Err(e) = crate::events::publish_to_channel(
-                    &state.redis_events,
-                    channel_id,
-                    WsServerBody::Typing {
+            match crate::messages::can_post(&state.pg, me, channel_id).await {
+                Ok(true) => {
+                    if let Err(e) = crate::events::publish_to_channel(
+                        &state.redis_events,
                         channel_id,
-                        account_id: me,
-                    },
-                )
-                .await
-                {
-                    tracing::warn!(me, channel_id, "typing fan-out failed: {e}");
+                        WsServerBody::Typing {
+                            channel_id,
+                            account_id: me,
+                        },
+                    )
+                    .await
+                    {
+                        tracing::warn!(me, channel_id, "typing fan-out failed: {e}");
+                    }
                 }
-            } else {
-                send_error(
-                    out,
-                    Some(msg.id),
-                    ErrorCode::Forbidden,
-                    "not a member of this channel",
-                );
+                Ok(false) => {
+                    let e = crate::messages::cannot_post();
+                    send_error(out, Some(msg.id), e.code, e.message);
+                }
+                Err(e) => {
+                    tracing::error!(me, "typing membership check failed: {e:#}");
+                    send_error(out, Some(msg.id), ErrorCode::Internal, "database error");
+                }
             }
         }
         WsClientBody::AckMailbox { ids } => {
             if ids.is_empty() {
-                return;
+                return true;
+            }
+            if ids.len() > MAX_ACK_IDS {
+                send_error(
+                    out,
+                    Some(msg.id),
+                    ErrorCode::InvalidRequest,
+                    format!("at most {MAX_ACK_IDS} ids per ack"),
+                );
+                return true;
             }
             if let Err(e) =
                 sqlx::query("DELETE FROM mailbox WHERE recipient_id = $1 AND id = ANY($2)")
@@ -763,14 +1045,22 @@ async fn handle_client_msg(
             {
                 tracing::error!(me, "mailbox ack failed: {e:#}");
                 send_error(out, Some(msg.id), ErrorCode::Internal, "database error");
+                return true;
             }
+            {
+                let mut mailbox = lock(&conn.mailbox);
+                for id in &ids {
+                    mailbox.sent.remove(id);
+                }
+            }
+            deliver_backlog(state, conn, out).await;
         }
         WsClientBody::VoiceJoin { channel_id } => {
-            match crate::voice::join(state, channel_id, me).await {
+            match crate::voice::join(state, channel_id, me, &conn.id).await {
                 Ok(participants) => {
                     // Direct reply so the joiner learns the participants
-                    // immediately, before (and independent of) the pub/sub
-                    // VoiceState that voice::join publishes to the channel.
+                    // even if its subscription has not caught up with a
+                    // freshly joined guild yet.
                     let _ = out
                         .send(frame_msg(WsServerMsg {
                             body: WsServerBody::VoiceState {
@@ -779,39 +1069,19 @@ async fn handle_client_msg(
                             },
                         }))
                         .await;
-                    // Pick up subscriptions in case the call sits in a
-                    // freshly opened DM the heartbeat has not synced yet.
-                    resync_now(state, conn, sub_tx).await;
+                    resync(state, conn, topics).await;
                 }
                 Err(e) => send_error(out, Some(msg.id), e.code, e.message),
             }
         }
         WsClientBody::VoiceLeave => {
-            // The wire message carries no channel id; the PK is
-            // (channel_id, account_id) so an account can be in multiple
-            // channels. Delete ALL of them and publish the fresh snapshot
-            // per affected channel — mirroring disconnect_cleanup. A 0-row
-            // delete is a no-op (not in any Call: no error, no event).
-            match sqlx::query_scalar::<_, i64>(
-                "DELETE FROM voice_participants WHERE account_id = $1 RETURNING channel_id",
-            )
-            .bind(me)
-            .fetch_all(&state.pg)
-            .await
-            {
-                Ok(channels) => {
-                    for channel_id in channels {
-                        crate::voice::publish_channel_snapshot(state, channel_id).await;
-                    }
-                    // The updated VoiceState reaches the leaver through
-                    // their still-active chan:{id} subscription.
-                }
-                Err(e) => {
-                    tracing::warn!(me, "voice leave query failed: {e:#}");
-                    send_error(out, Some(msg.id), ErrorCode::Internal, "database error");
-                }
+            // The wire message carries no channel id: leave every Call this
+            // connection is in. None is fine (no error, no event). The
+            // updated VoiceState reaches the leaver through their
+            // still-active chan:{id} subscription.
+            if let Err(e) = crate::voice::leave_all(state, me, &conn.id).await {
+                send_error(out, Some(msg.id), e.code, e.message);
             }
-            // not in a Call: nothing to do, no error
         }
         WsClientBody::CallSignal { call_id, to, kind } => {
             if let Err(e) = crate::voice::relay_signal(state, call_id, me, to, kind).await {
@@ -824,17 +1094,39 @@ async fn handle_client_msg(
         // version does not know) are dropped here without a reply.
         _ => tracing::debug!(me, "ignoring unrecognized ws client body"),
     }
+    true
 }
 
-/// Run one subscription resync. On failure the cached channel set is left
-/// untouched so the next heartbeat retries.
-async fn resync_now(
-    state: &AppState,
-    conn: &mut ConnState,
-    sub_tx: &mpsc::Sender<HashSet<Arc<str>>>,
-) {
-    if let Err(e) = sync_subscriptions(state, conn, sub_tx).await {
-        tracing::warn!(conn.me, "subscription resync failed: {e:#}");
+/// Send the next page of a mailbox too large for `Ready`, if there is one.
+/// On failure the backlog stays marked, so the next ack or heartbeat retries.
+async fn deliver_backlog(state: &AppState, conn: &Conn, out: &mpsc::Sender<WsMessage>) {
+    let sent: Vec<i64> = {
+        let mut mailbox = lock(&conn.mailbox);
+        if !mailbox.backlog {
+            return;
+        }
+        // Live pushes flow again before the table is read: an item stored
+        // too late for the page below still gets its push.
+        mailbox.backlog = false;
+        mailbox.sent.iter().copied().collect()
+    };
+    let more = match crate::mailbox::next_page(&state.pg, conn.me, &sent).await {
+        Ok((items, more)) => {
+            for item in items {
+                if lock(&conn.mailbox).sent.insert(item.id) {
+                    let body = WsServerBody::MailboxAppend(item);
+                    let _ = out.send(frame_msg(WsServerMsg { body })).await;
+                }
+            }
+            more
+        }
+        Err(e) => {
+            tracing::error!(conn.me, "mailbox page failed: {e:#}");
+            true
+        }
+    };
+    if more {
+        lock(&conn.mailbox).backlog = true;
     }
 }
 
@@ -863,8 +1155,8 @@ fn send_error(
 /// Every channel id `me` can currently read: all channels of their guilds
 /// (text AND voice — VoiceState/Typing ride the same `chan:{id}` topics)
 /// plus their DM channels.
-async fn my_channels(pg: &PgPool, me: i64) -> sqlx::Result<Vec<i64>> {
-    sqlx::query_scalar(
+async fn my_channels(pg: &PgPool, me: i64) -> sqlx::Result<HashSet<i64>> {
+    let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT c.id FROM channels c \
          JOIN guild_members gm ON gm.guild_id = c.guild_id \
          WHERE gm.account_id = $1 \
@@ -873,48 +1165,109 @@ async fn my_channels(pg: &PgPool, me: i64) -> sqlx::Result<Vec<i64>> {
     )
     .bind(me)
     .fetch_all(pg)
-    .await
+    .await?;
+    Ok(ids.into_iter().collect())
 }
 
-/// The full pub/sub topic set for an account: the directed topic plus one
-/// topic per readable channel. Topic strings are identical to the ones the
-/// REST publishers in [`crate::events`] PUBLISH to.
-fn subscription_names(me: i64, channels: &HashSet<i64>) -> HashSet<Arc<str>> {
-    let mut set = HashSet::with_capacity(channels.len() + 1);
-    set.insert(Arc::from(format!("acct:{me}")));
-    for c in channels {
-        set.insert(Arc::from(format!("chan:{c}")));
+/// The full pub/sub topic set for an account: its directed and control
+/// topics plus one topic per readable channel. Topic strings are identical to
+/// the ones [`crate::events`] publishes to.
+fn topic_names(me: i64, channels: &HashSet<i64>) -> HashSet<Arc<str>> {
+    [format!("acct:{me}"), format!("ctl:{me}")]
+        .into_iter()
+        .chain(channels.iter().map(|c| format!("chan:{c}")))
+        .map(Arc::from)
+        .collect()
+}
+
+/// Recompute the topic set from the database and hand it to the forwarder
+/// task. On failure the current set stays until the next resync.
+async fn resync(state: &AppState, conn: &Conn, topics: &mpsc::Sender<TopicSet>) {
+    let revocations = conn.revocations.load(Ordering::SeqCst);
+    match my_channels(&state.pg, conn.me).await {
+        Ok(channels) => {
+            // A send error means the forwarder is gone, i.e. the connection
+            // is already ending.
+            let _ = topics
+                .send(TopicSet {
+                    topics: topic_names(conn.me, &channels),
+                    revocations,
+                })
+                .await;
+        }
+        Err(e) => tracing::warn!(conn.me, "subscription resync failed: {e:#}"),
     }
-    set
-}
-
-/// Recompute the desired topic set (and the Typing fast-path cache) from
-/// the database and hand the topic set to the forwarder task.
-async fn sync_subscriptions(
-    state: &AppState,
-    conn: &mut ConnState,
-    sub_tx: &mpsc::Sender<HashSet<Arc<str>>>,
-) -> sqlx::Result<()> {
-    let channels: HashSet<i64> = my_channels(&state.pg, conn.me).await?.into_iter().collect();
-    conn.channels = Some(channels.clone());
-    // A send error means the forwarder is gone, i.e. the connection is
-    // already tearing down.
-    let _ = sub_tx.send(subscription_names(conn.me, &channels)).await;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Presence
 // ---------------------------------------------------------------------------
 
-async fn set_presence(redis: &ConnectionManager, me: i64) -> Result<(), redis::RedisError> {
-    let mut conn = redis.clone();
-    redis::cmd("SET")
-        .arg(format!("presence:{me}"))
-        .arg("1")
+/// Refresh `KEYS[1]` for connection `ARGV[1]` unless another one holds it.
+static REFRESH_PRESENCE: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        "local holder = redis.call('GET', KEYS[1]) \
+         if holder and holder ~= ARGV[1] then return 0 end \
+         redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]) \
+         return 1",
+    )
+});
+
+/// Remove `KEYS[1]` for connection `ARGV[1]` unless another one holds it.
+static RELEASE_PRESENCE: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        "local holder = redis.call('GET', KEYS[1]) \
+         if holder and holder ~= ARGV[1] then return 0 end \
+         redis.call('DEL', KEYS[1]) \
+         return 1",
+    )
+});
+
+/// Make `conn` the account's live connection. Taking presence and announcing
+/// it is one transaction, so announcements come in the order of the claims.
+async fn claim_presence(state: &AppState, conn: &Conn) -> Result<(), redis::RedisError> {
+    let connected = Control::Connected {
+        conn: conn.id.clone(),
+    };
+    let (topic, payload) = control_publish(conn.me, &connected);
+    redis::pipe()
+        .atomic()
+        .cmd("SET")
+        .arg(format!("presence:{}", conn.me))
+        .arg(&conn.id)
         .arg("EX")
         .arg(PRESENCE_TTL_SECS)
-        .query_async::<()>(&mut conn)
+        .ignore()
+        .publish(topic, payload)
+        .ignore()
+        .query_async(&mut state.redis.clone())
+        .await
+}
+
+/// Refresh presence; false when a newer connection has taken it over. A Redis
+/// failure is no answer, so it counts as still live.
+async fn still_live(state: &AppState, conn: &Conn) -> bool {
+    REFRESH_PRESENCE
+        .key(format!("presence:{}", conn.me))
+        .arg(&conn.id)
+        .arg(PRESENCE_TTL_SECS)
+        .invoke_async(&mut state.redis.clone())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(conn.me, "presence refresh failed: {e}");
+            true
+        })
+}
+
+/// Give presence up; false when a newer connection holds it.
+async fn release_presence(
+    redis: &ConnectionManager,
+    conn: &Conn,
+) -> Result<bool, redis::RedisError> {
+    RELEASE_PRESENCE
+        .key(format!("presence:{}", conn.me))
+        .arg(&conn.id)
+        .invoke_async(&mut redis.clone())
         .await
 }
 
@@ -953,26 +1306,29 @@ async fn fan_out_presence(state: &AppState, me: i64, online: bool) -> Result<(),
     Ok(())
 }
 
-/// Batch `EXISTS presence:{id}` for the given accounts. Failures degrade
-/// to "all offline": the protocol allows stale presence in snapshots.
-async fn presence_map(
+/// Set the online flag of every brief from `EXISTS presence:{id}`, in one
+/// round trip. Best effort: on Redis failure everyone reads as offline (the
+/// protocol explicitly allows stale snapshot presence; live pushes follow).
+pub(crate) async fn stamp_presence<'a>(
     redis: &ConnectionManager,
-    ids: &[i64],
-) -> Result<HashMap<i64, bool>, redis::RedisError> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
+    briefs: impl Iterator<Item = &'a mut AccountBrief>,
+) {
+    let mut briefs: Vec<&mut AccountBrief> = briefs.collect();
+    if briefs.is_empty() {
+        return;
     }
-    let mut pipe = redis::Pipeline::new();
-    for id in ids {
-        pipe.exists(format!("presence:{id}"));
+    let mut pipe = redis::pipe();
+    for brief in &briefs {
+        pipe.exists(format!("presence:{}", brief.id));
     }
-    let mut conn = redis.clone();
-    let results: Vec<i64> = pipe.query_async(&mut conn).await?;
-    Ok(ids
-        .iter()
-        .zip(results)
-        .map(|(id, n)| (*id, n != 0))
-        .collect())
+    match pipe.query_async::<Vec<bool>>(&mut redis.clone()).await {
+        Ok(online) => {
+            for (brief, online) in briefs.iter_mut().zip(online) {
+                brief.online = online;
+            }
+        }
+        Err(e) => tracing::warn!("presence lookup failed, showing everyone offline: {e}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -986,7 +1342,9 @@ struct Ready {
     outgoing_requests: Vec<AccountBrief>,
     guilds: Vec<GuildInfo>,
     dm_channels: Vec<DmChannel>,
-    mailbox: Vec<MailboxItem>,
+    /// The first page of waiting items; `mailbox_backlog` if there are more.
+    mailbox: Vec<bysyc_common::protocol::MailboxItem>,
+    mailbox_backlog: bool,
 }
 
 async fn ready_snapshot(state: &AppState, me: i64) -> Result<Ready, ApiError> {
@@ -1002,7 +1360,7 @@ async fn ready_snapshot(state: &AppState, me: i64) -> Result<Ready, ApiError> {
         outgoing_requests_res,
         guild_rows_res,
         dm_rows_res,
-        mail_rows_res,
+        mailbox_res,
     ) = tokio::join!(
         sqlx::query(
             "SELECT id, username, identity_key, \
@@ -1053,13 +1411,7 @@ async fn ready_snapshot(state: &AppState, me: i64) -> Result<Ready, ApiError> {
         )
         .bind(me)
         .fetch_all(pg),
-        sqlx::query(
-            "SELECT id, sender_id, content, \
-                    (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_ms \
-             FROM mailbox WHERE recipient_id = $1 ORDER BY id",
-        )
-        .bind(me)
-        .fetch_all(pg),
+        crate::mailbox::next_page(pg, me, &[]),
     );
 
     let row = account_row?;
@@ -1116,34 +1468,17 @@ async fn ready_snapshot(state: &AppState, me: i64) -> Result<Ready, ApiError> {
         });
     }
 
-    let mail_rows = mail_rows_res?;
-    let mut mailbox = Vec::with_capacity(mail_rows.len());
-    for r in mail_rows {
-        mailbox.push(MailboxItem {
-            id: r.try_get("id")?,
-            sender_id: r.try_get("sender_id")?,
-            content: r.try_get("content")?,
-            created_at_ms: r.try_get("created_at_ms")?,
-        });
-    }
-
-    // Stamp presence flags across every brief in the snapshot. Best
-    // effort: on Redis failure everyone reads as offline (the protocol
-    // explicitly allows stale snapshot presence; live pushes follow).
-    let mut brief_ids: Vec<i64> = Vec::new();
-    for b in friends
-        .iter()
-        .chain(incoming_requests.iter())
-        .chain(outgoing_requests.iter())
-    {
-        brief_ids.push(b.id);
-    }
-    brief_ids.extend(dm_channels.iter().map(|d| d.peer.id));
+    let (mailbox, mailbox_backlog) = mailbox_res?;
 
     // Wave 2: the guild-channel query needs the guild ids and the presence
-    // probe needs the brief ids — independent of each other, so they share
+    // probe needs the briefs — independent of each other, so they share
     // one wait.
-    let (chan_rows_res, online_res) = tokio::join!(
+    let briefs = friends
+        .iter_mut()
+        .chain(incoming_requests.iter_mut())
+        .chain(outgoing_requests.iter_mut())
+        .chain(dm_channels.iter_mut().map(|d| &mut d.peer));
+    let (chan_rows_res, ()) = tokio::join!(
         async {
             if guild_ids.is_empty() {
                 Ok(Vec::new())
@@ -1156,7 +1491,7 @@ async fn ready_snapshot(state: &AppState, me: i64) -> Result<Ready, ApiError> {
                 .await
             }
         },
-        presence_map(&state.redis, &brief_ids),
+        stamp_presence(&state.redis, briefs),
     );
     // Build a guild_id -> index map once so per-channel attachment is O(1)
     // instead of an O(guilds.len()) linear scan per channel (the previous
@@ -1176,21 +1511,7 @@ async fn ready_snapshot(state: &AppState, me: i64) -> Result<Ready, ApiError> {
             name: cr.try_get("name")?,
         });
     }
-    let online = match online_res {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::warn!(
-                me,
-                "presence lookup failed, snapshot shows everyone offline: {e}"
-            );
-            HashMap::new()
-        }
-    };
-    let stamp = |b: &mut AccountBrief| b.online = online.get(&b.id).copied().unwrap_or(false);
-    friends.iter_mut().for_each(stamp);
-    incoming_requests.iter_mut().for_each(stamp);
-    outgoing_requests.iter_mut().for_each(stamp);
-    dm_channels.iter_mut().for_each(|d| stamp(&mut d.peer));
+    crate::guilds::fill_members(state, &mut guilds).await?;
 
     Ok(Ready {
         account,
@@ -1200,6 +1521,7 @@ async fn ready_snapshot(state: &AppState, me: i64) -> Result<Ready, ApiError> {
         guilds,
         dm_channels,
         mailbox,
+        mailbox_backlog,
     })
 }
 
@@ -1223,16 +1545,30 @@ async fn briefs(pg: &PgPool, sql: &'static str, me: i64) -> sqlx::Result<Vec<Acc
 // Writer
 // ---------------------------------------------------------------------------
 
-async fn write_loop(mut sink: SplitSink<WebSocket, WsMessage>, mut rx: mpsc::Receiver<WsMessage>) {
-    while let Some(msg) = rx.recv().await {
-        if sink.send(msg).await.is_err() {
-            break; // socket is gone; remaining frames are dropped
+/// Write queued frames until told to close (which overtakes whatever is still
+/// queued) or the client stops taking them.
+async fn write_loop(
+    mut sink: SplitSink<WebSocket, WsMessage>,
+    mut rx: mpsc::Receiver<WsMessage>,
+    mut close: oneshot::Receiver<CloseFrame>,
+) {
+    loop {
+        let (msg, last) = tokio::select! {
+            biased;
+            frame = &mut close => (WsMessage::Close(frame.ok()), true),
+            msg = rx.recv() => match msg {
+                Some(msg) => (msg, false),
+                None => (WsMessage::Close(None), true),
+            },
+        };
+        let sent = tokio::time::timeout(WRITE_TIMEOUT, sink.send(msg)).await;
+        if last || !matches!(sent, Ok(Ok(()))) {
+            return;
         }
     }
-    let _ = sink.send(WsMessage::Close(None)).await;
 }
 
-/// Encode a direct (non-bus) server frame as a binary MessagePack message —
+/// Encode a server frame as a binary MessagePack message —
 /// the gateway's only write format since protocol v2.
 fn frame_msg(msg: WsServerMsg) -> WsMessage {
     WsMessage::Binary(encode_ws_server_msg(&msg).into())
@@ -1243,149 +1579,150 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subscription_names_cover_direct_and_channel_topics() {
-        let channels = HashSet::from([10, 11]);
-        let set = subscription_names(7, &channels);
-        assert_eq!(set.len(), 3, "one directed + one per channel");
-        assert!(set.contains("acct:7"));
-        assert!(set.contains("chan:10"));
-        assert!(set.contains("chan:11"));
+    fn topic_names_cover_direct_control_and_channel_topics() {
+        let set = topic_names(7, &HashSet::from([10, 11]));
+        assert_eq!(set, topic_set(&["acct:7", "ctl:7", "chan:10", "chan:11"]));
     }
 
     #[test]
-    fn frame_msg_encodes_msgpack_envelope() {
-        let frame = frame_msg(WsServerMsg {
-            body: WsServerBody::Presence {
-                account_id: 2,
-                online: true,
-            },
-        });
-        match frame {
-            WsMessage::Binary(data) => {
-                let parsed = bysyc_common::protocol::decode_ws_server_msg(&data)
-                    .expect("valid msgpack frame");
-                assert_eq!(
-                    parsed.body,
-                    WsServerBody::Presence {
-                        account_id: 2,
-                        online: true,
-                    }
-                );
-            }
-            other => panic!("expected binary frame, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn event_frame_transcodes_pubsub_json_to_msgpack() {
+    fn client_events_transcode_from_json_to_msgpack() {
         // The exact bytes `crate::events` puts on Redis (its pinned envelope).
         let payload = r#"{"body":{"presence":{"account_id":2,"online":true}}}"#;
-        let frame = event_frame(payload).expect("pubsub payload transcodes");
-        let WsMessage::Binary(data) = frame else {
-            panic!("expected binary frame, got {frame:?}");
+        let Some(BusEvent::Push {
+            topic,
+            frame: WsMessage::Binary(data),
+            mailbox_item: None,
+        }) = bus_event("acct:1", payload)
+        else {
+            panic!("expected a binary push");
         };
+        assert_eq!(&*topic, "acct:1");
         let parsed = bysyc_common::protocol::decode_ws_server_msg(&data).expect("decodes");
         assert_eq!(
-            parsed,
-            WsServerMsg {
-                body: WsServerBody::Presence {
-                    account_id: 2,
-                    online: true,
-                }
+            parsed.body,
+            WsServerBody::Presence {
+                account_id: 2,
+                online: true,
             }
         );
-        assert!(event_frame("not json").is_none());
+        assert!(bus_event("acct:1", "not json").is_none());
+    }
+
+    #[test]
+    fn control_messages_never_become_client_frames() {
+        let control = Control::Connected { conn: "c".into() };
+        let (topic, payload) = control_publish(1, &control);
+        let Some(BusEvent::Control { control: got, .. }) = bus_event(&topic, &payload) else {
+            panic!("expected a control event");
+        };
+        assert_eq!(got, control);
+        assert!(bus_event("acct:1", &payload).is_none());
     }
 
     #[test]
     fn assign_is_round_robin_over_all_workers() {
-        let (bus, _rxs) = EventBus::with_workers(4);
+        let (bus, _rxs) = EventBus::with_workers(4, Timing::default());
         let homes: Vec<usize> = (0..8).map(|_| bus.assign()).collect();
         assert_eq!(homes, vec![0, 1, 2, 3, 0, 1, 2, 3]);
-        let (one, _rxs) = EventBus::with_workers(1);
+        let (one, _rxs) = EventBus::with_workers(1, Timing::default());
         for _ in 0..5 {
             assert_eq!(one.assign(), 0);
         }
     }
 
-    #[tokio::test]
-    async fn typing_cache_and_membership_start_empty() {
-        let conn = ConnState::new(1);
-        assert_eq!(conn.channel_readable(10), None);
+    #[test]
+    fn pace_allows_a_burst_then_a_steady_rate() {
+        let t0 = Instant::now() + Duration::from_secs(60);
+        let mut pace = Pace::new(t0);
+        for _ in 0..FRAME_BURST {
+            assert!(pace.next_frame_at() <= t0);
+            pace.frame_read(t0);
+        }
+        // Bucket empty: one frame per refill interval.
+        let step = Duration::from_secs(1) / FRAMES_PER_SEC;
+        assert_eq!(pace.next_frame_at(), t0 + step);
+        pace.frame_read(t0 + step);
+        assert_eq!(pace.next_frame_at(), t0 + step * 2);
+        // A quiet spell refills it, but never beyond one burst.
+        let later = t0 + Duration::from_secs(3600);
+        for _ in 0..FRAME_BURST {
+            assert!(pace.next_frame_at() <= later);
+            pace.frame_read(later);
+        }
+        assert!(pace.next_frame_at() > later);
+    }
+
+    #[test]
+    fn mailbox_pushes_go_out_once_and_wait_for_a_backlog() {
+        let conn = Conn::new(1, "session".into());
+        lock(&conn.mailbox).sent.insert(5);
+        assert!(!conn.takes_mailbox_push(5), "was in Ready already");
+        assert!(conn.takes_mailbox_push(6));
+        assert!(!conn.takes_mailbox_push(6));
+        lock(&conn.mailbox).backlog = true;
+        assert!(!conn.takes_mailbox_push(7), "comes with the next page");
     }
 
     fn topic_set(topics: &[&str]) -> HashSet<Arc<str>> {
         topics.iter().map(|t| Arc::from(*t)).collect()
     }
 
-    #[tokio::test]
-    async fn bus_subscribes_on_first_holder_and_unsubscribes_on_last() {
-        let (bus, mut worker_rxs) = EventBus::with_workers(1);
+    #[test]
+    fn bus_subscribes_on_first_holder_and_unsubscribes_on_last() {
+        let (bus, mut worker_rxs) = EventBus::with_workers(1, Timing::default());
         let mut cmds = worker_rxs.remove(0);
 
         // First holder: everything gets subscribed.
         let desired = topic_set(&["acct:7", "chan:10"]);
         let mut first = HashSet::new();
-        bus.set_topics(0, &mut first, desired.clone()).await;
+        bus.set_topics(0, &mut first, desired.clone());
         assert_eq!(first, desired);
-        let mut adds = 0;
-        while let Ok(cmd) = cmds.try_recv() {
-            assert!(
-                matches!(cmd, WorkerCmd::Add(_)),
-                "expected Add, got {cmd:?}"
-            );
-            adds += 1;
-        }
-        assert_eq!(adds, 2);
+        let Ok(WorkerCmd::Add(added)) = cmds.try_recv() else {
+            panic!("expected Add");
+        };
+        assert_eq!(added.into_iter().collect::<HashSet<_>>(), desired);
 
         // A second holder of the same topics must not touch the worker,
-        // and releasing it must not unsubscribe the first.
+        // releasing it must not unsubscribe the first, and an unchanged set
+        // short-circuits entirely.
         let mut second = HashSet::new();
-        bus.set_topics(0, &mut second, desired.clone()).await;
-        assert!(cmds.try_recv().is_err(), "no worker traffic expected");
-        bus.set_topics(0, &mut second, HashSet::new()).await;
-        assert!(cmds.try_recv().is_err(), "no worker traffic expected");
-
-        // An unchanged desired set short-circuits entirely.
-        bus.set_topics(0, &mut first, desired.clone()).await;
+        bus.set_topics(0, &mut second, desired.clone());
+        bus.set_topics(0, &mut second, HashSet::new());
+        bus.set_topics(0, &mut first, desired.clone());
         assert!(cmds.try_recv().is_err(), "no worker traffic expected");
 
         // Last holder out: everything gets unsubscribed.
-        bus.set_topics(0, &mut first, HashSet::new()).await;
-        let mut removes = 0;
-        while let Ok(cmd) = cmds.try_recv() {
-            assert!(
-                matches!(cmd, WorkerCmd::Remove(_)),
-                "expected Remove, got {cmd:?}"
-            );
-            removes += 1;
-        }
-        assert_eq!(removes, 2);
+        bus.set_topics(0, &mut first, HashSet::new());
+        let Ok(WorkerCmd::Remove(removed)) = cmds.try_recv() else {
+            panic!("expected Remove");
+        };
+        assert_eq!(removed.into_iter().collect::<HashSet<_>>(), desired);
+        assert!(cmds.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn workers_track_their_holdings_independently() {
+    #[test]
+    fn workers_track_their_holdings_independently() {
         // The same topic homed on two workers (two connections of different
         // homes both read it) is subscribed once per worker; the rings and
         // refcounts never bleed across workers.
-        let (bus, mut worker_rxs) = EventBus::with_workers(2);
+        let (bus, mut worker_rxs) = EventBus::with_workers(2, Timing::default());
         let mut cmds0 = worker_rxs.remove(0);
         let mut cmds1 = worker_rxs.remove(0);
 
         let desired = topic_set(&["chan:10"]);
         let mut a = HashSet::new();
         let mut b = HashSet::new();
-        bus.set_topics(0, &mut a, desired.clone()).await;
-        bus.set_topics(1, &mut b, desired.clone()).await;
+        bus.set_topics(0, &mut a, desired.clone());
+        bus.set_topics(1, &mut b, desired.clone());
         assert!(matches!(cmds0.try_recv(), Ok(WorkerCmd::Add(_))));
         assert!(matches!(cmds1.try_recv(), Ok(WorkerCmd::Add(_))));
 
         // Releasing on one worker leaves the other's subscription intact.
-        bus.set_topics(0, &mut a, HashSet::new()).await;
+        bus.set_topics(0, &mut a, HashSet::new());
         assert!(matches!(cmds0.try_recv(), Ok(WorkerCmd::Remove(_))));
         assert!(cmds1.try_recv().is_err(), "worker 1 must be untouched");
 
-        bus.set_topics(1, &mut b, HashSet::new()).await;
+        bus.set_topics(1, &mut b, HashSet::new());
         assert!(matches!(cmds1.try_recv(), Ok(WorkerCmd::Remove(_))));
     }
 }
