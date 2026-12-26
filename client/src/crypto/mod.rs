@@ -58,6 +58,7 @@ pub use envelope::Envelope;
 pub use keys::KeyStore;
 #[cfg(test)]
 use keys::MemKeyStore;
+pub(crate) use keys::SCOPE_OLM_ACCOUNT;
 pub use megolm::PendingShare;
 
 use std::collections::HashMap;
@@ -70,8 +71,8 @@ use vodozemac::olm::{
 };
 
 use keys::{
-    SCOPE_MEGOLM_IN, SCOPE_MEGOLM_OUT, SCOPE_OLM_ACCOUNT, SCOPE_OLM_SESSIONS, SCOPE_PENDING_SHARES,
-    STORE_SALT, derive_pickle_key,
+    SCOPE_MEGOLM_IN, SCOPE_MEGOLM_OUT, SCOPE_OLM_SESSIONS, SCOPE_PENDING_SHARES, STORE_SALT,
+    derive_pickle_key,
 };
 use megolm::{
     InboundSessionRecord, OutboundSession, OutboundSessionRecord, inbound_from_session_key,
@@ -279,6 +280,40 @@ impl Engine {
             eprintln!("bysyc crypto: failed to persist account after OTK upload: {e}");
         }
         wire
+    }
+
+    /// At least `n` one-time prekeys awaiting upload, in the wire format of
+    /// [`Engine::uploadable_otks`]. They stay unpublished until
+    /// [`Engine::mark_otks_published`], so a failed upload offers the same
+    /// keys again. The private halves are persisted before this returns;
+    /// vodozemac keeps the newest 5000 of them, far above what an Instance
+    /// holds for one Account.
+    pub fn unpublished_otks(&self, n: usize) -> anyhow::Result<Vec<String>> {
+        let mut inner = self.lock();
+        let missing = n.saturating_sub(inner.account.one_time_keys().len());
+        if missing > 0 {
+            inner.account.generate_one_time_keys(missing);
+            inner.dirty |= dirty::OLM_ACCOUNT;
+            self.persist(&mut inner)
+                .context("persisting fresh one-time keys")?;
+        }
+        let mut wire: Vec<String> = inner
+            .account
+            .one_time_keys()
+            .into_iter()
+            .map(|(key_id, public)| olm::otk_wire_format(String::from(key_id), public))
+            .collect();
+        wire.sort();
+        Ok(wire)
+    }
+
+    /// The Instance accepted the keys from [`Engine::unpublished_otks`].
+    pub fn mark_otks_published(&self) -> anyhow::Result<()> {
+        let mut inner = self.lock();
+        inner.account.mark_keys_as_published();
+        inner.dirty |= dirty::OLM_ACCOUNT;
+        self.persist(&mut inner)
+            .context("persisting published one-time keys")
     }
 
     /// Encrypt `plaintext` to one peer over Olm (DM content, or a Megolm
@@ -944,6 +979,22 @@ mod tests {
     }
 
     /// (b) Olm: prekey bootstrap, both directions, session reuse.
+    #[test]
+    fn otks_stay_unpublished_until_marked() {
+        let store: Arc<MemKeyStore> = Default::default();
+        let engine = Engine::new(store.clone(), "pw".into()).unwrap();
+        let first = engine.unpublished_otks(10).unwrap();
+        assert_eq!(first.len(), 10);
+        assert_eq!(engine.unpublished_otks(10).unwrap(), first);
+        drop(engine);
+        // Also across a restart: an interrupted upload repeats itself.
+        let engine = Engine::new(store, "pw".into()).unwrap();
+        assert_eq!(engine.unpublished_otks(5).unwrap(), first);
+        engine.mark_otks_published().unwrap();
+        let next = engine.unpublished_otks(10).unwrap();
+        assert!(next.iter().all(|key| !first.contains(key)));
+    }
+
     #[test]
     fn olm_prekey_roundtrip_and_reuse() {
         let world = World::new();
