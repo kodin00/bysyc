@@ -1486,7 +1486,7 @@ pub fn image_popup(
     // also borrow `open` mutably. A separate flag sidesteps that.
     let mut esc = false;
     egui::Window::new(popup.name.as_str())
-        .id(egui::Id::new(("attachment_popup", att_id)))
+        .id(egui::Id::unique(("attachment_popup", att_id)))
         .open(&mut open)
         .collapsible(false)
         .default_size(screen_max)

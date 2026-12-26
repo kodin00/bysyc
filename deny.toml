@@ -3,11 +3,11 @@
 # Run locally with: cargo deny check advisories bans licenses sources
 
 [advisories]
-# RUSTSEC vulnerability advisories always fail the check (built-in, cannot
-# be relaxed) — that is the real security gate. Unmaintained crates are
-# ignored for now because transitive trees carry plenty of them; switch to
-# "workspace" once the direct dependency surface is audited. Yanked crates
-# only warn.
+# RUSTSEC vulnerability advisories always fail the check — that is the real
+# security gate. Fix a finding by upgrading; add an ignore only when no patched
+# release exists, with the reason. Unmaintained crates are ignored for now
+# because transitive trees carry plenty of them; switch to "workspace" once the
+# direct dependency surface is audited. Yanked crates only warn.
 unmaintained = "none"
 yanked = "warn"
 ignore = []
@@ -20,17 +20,25 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
     "CC0-1.0",
     "ISC",
     "MIT",
     "MPL-2.0",
+    "NCSA",
     "OFL-1.1",
     "OpenSSL",
+    "Ubuntu-font-1.0",
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "Zlib",
 ]
 confidence-threshold = 0.8
+
+# The workspace crates are unpublished and carry no license field.
+[licenses.private]
+ignore = true
 
 [bans]
 # Warn on duplicate crate versions rather than hard-failing: benign
