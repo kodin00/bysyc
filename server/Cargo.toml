@@ -2,6 +2,7 @@
 name = "bysyc-server"
 version.workspace = true
 edition.workspace = true
+publish = false
 
 [dependencies]
 bysyc-common = { workspace = true }
@@ -13,7 +14,9 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 argon2 = "0.6"
 rand = "0.10"
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
-aws-sdk-s3 = "1"
+# No default features: they pull in a second, legacy TLS stack (hyper 0.14 +
+# rustls 0.21) and sigv4a, neither of which plain SigV4 against SeaweedFS needs.
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
@@ -32,8 +35,8 @@ hex = "0.4"
 # `#[tokio::test]` + spawn/net/time, axum to `axum::serve` the router,
 # bysyc-common for the WS MessagePack codec types, sqlx for direct DB access
 # (minting registration invites, seeding the voice-cap fixture).
-testcontainers = "0.23"
-tokio-tungstenite = "0.28"
+testcontainers = "0.27"
+tokio-tungstenite = "0.29"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tokio = { workspace = true }
 axum = { version = "0.8", features = ["ws"] }
