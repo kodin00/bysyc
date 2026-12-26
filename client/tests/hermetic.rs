@@ -25,7 +25,7 @@ use bysyc_common::protocol::{
 use bysyc_server::{Config, boot, router, ws};
 use eframe::egui::Context as EguiContext;
 use rand::distr::{Alphanumeric, SampleString};
-use testcontainers::runners::AsyncRunner;
+use testcontainers::{ImageExt, runners::AsyncRunner};
 use testcontainers_modules::{postgres, redis};
 
 use common::Side;
@@ -40,11 +40,15 @@ fn invite_code() -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_accounts_full_flow_hermetic() {
     // ---- 1. Containers: postgres:16 + redis:7 -------------------------------
+    // Tags are pinned: the module defaults (postgres 11, redis 5) predate what
+    // the server needs — sessions rely on GETEX (redis 6.2+).
     let pg_container = postgres::Postgres::default()
+        .with_tag("16-alpine")
         .start()
         .await
         .expect("start postgres container");
     let redis_container = redis::Redis::default()
+        .with_tag("7-alpine")
         .start()
         .await
         .expect("start redis container");

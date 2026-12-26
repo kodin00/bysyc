@@ -538,7 +538,7 @@ fn guild_popup(
     let mut open = mv.guild_popup;
     let mut close = false;
     egui::Window::new("Add a guild")
-        .id(egui::Id::new("guild_popup"))
+        .id(egui::Id::unique("guild_popup"))
         .open(&mut open)
         .collapsible(false)
         .show(ctx, |ui| {
@@ -679,7 +679,7 @@ fn dm_picker(
     let mut close = false;
     let mut esc = false;
     egui::Window::new("Start a direct message")
-        .id(egui::Id::new("dm_picker"))
+        .id(egui::Id::unique("dm_picker"))
         .open(&mut open)
         .collapsible(false)
         .show(ctx, |ui| {
@@ -785,7 +785,7 @@ fn invite_window(state: &Arc<Mutex<ClientState>>, ctx: &egui::Context) {
     let invite = { guard(state).main().and_then(|m| m.invite.clone()) };
     let Some((guild, code)) = invite else { return };
     egui::Window::new("Guild invite")
-        .id(egui::Id::new("invite_window"))
+        .id(egui::Id::unique("invite_window"))
         .collapsible(false)
         .show(ctx, |ui| {
             ui.label(format!("Invite to {guild}:"));
@@ -1112,7 +1112,7 @@ fn channel_popup(
     let mut open = mv.channel_popup;
     let mut close = false;
     egui::Window::new("New channel")
-        .id(egui::Id::new("channel_popup"))
+        .id(egui::Id::unique("channel_popup"))
         .open(&mut open)
         .collapsible(false)
         .show(ctx, |ui| {
@@ -1962,8 +1962,8 @@ fn chat(
         // Whether we sit at the bottom gates "Load older" anchoring on the
         // next click: a stuck-to-bottom reader must not be yanked up when
         // the older page prepends.
-        mv.chat_at_bottom =
-            scrolled.state.offset.y + 1.0 >= scrolled.content_size.y - scrolled.inner_rect.height();
+        mv.chat_at_bottom = scrolled.state.clamped_offset().y + 1.0
+            >= scrolled.content_size.y - scrolled.inner_rect.height();
 
         // Lazy scroll: reaching the top (or clicking "Load older") fetches
         // the page before the oldest message we hold. A cooldown stops a
@@ -1971,7 +1971,7 @@ fn chat(
         // reading position as older rows prepend. Skipped on the channel-
         // switch frame (scroll_reset) so the bottom-landing pin above isn't
         // mistaken for a scroll-to-top.
-        let at_top = scrolled.state.offset.y <= 1.0;
+        let at_top = scrolled.state.clamped_offset().y <= 1.0;
         let cooldown = mv
             .last_load_attempt
             .is_none_or(|(_, t)| t.elapsed() > std::time::Duration::from_millis(800));
@@ -2236,7 +2236,7 @@ fn message_row(
             let armed = mv.msg_delete_confirm.is_some_and(|(id, _)| id == row.id);
             let row_rect = content.response.rect.with_max_x(ui.max_rect().max.x);
             let hovered = ui
-                .interact(row_rect, ui.id().with("hover"), egui::Sense::hover())
+                .interact(row_rect, ui.scope_id().with("hover"), egui::Sense::hover())
                 .hovered();
             if hovered || armed {
                 let size = egui::Vec2::splat(row_rect.height().min(MSG_ACTION_SIZE));
@@ -2586,7 +2586,7 @@ fn msg_delete_confirm_popup(
     }
     let mut open = true;
     egui::Popup::from_response(anchor)
-        .id(egui::Id::new("msg_delete_confirm"))
+        .id(egui::Id::unique("msg_delete_confirm"))
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.label("Delete this message?");
