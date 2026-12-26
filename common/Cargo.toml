@@ -2,6 +2,7 @@
 name = "bysyc-common"
 version.workspace = true
 edition.workspace = true
+publish = false
 
 [dependencies]
 rmp-serde = "1"
