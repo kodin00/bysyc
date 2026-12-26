@@ -75,7 +75,9 @@ fn env() -> &'static EnvUrls {
                     .expect("start backing services");
                 // Install the WS event bus on THIS runtime: its subscriber
                 // workers must outlive every test, and a per-test runtime is
-                // torn down with its test.
+                // torn down with its test. It spawns, so it needs the runtime
+                // entered — this thread is outside `block_on` here.
+                let _guard = rt.enter();
                 ws::start_event_bus(&urls.redis_url, 2);
                 tx.send(urls).expect("send env urls");
                 // Park forever: the runtime, the containers, and the bus
@@ -107,7 +109,8 @@ async fn start_backing_services()
         .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
         .start()
         .await?;
-    let s3 = GenericImage::new("localstack/localstack", "latest")
+    // Pinned: 4.14.0 is the last release that runs without an auth token.
+    let s3 = GenericImage::new("localstack/localstack", "4.14.0")
         .with_exposed_port(4566.tcp())
         .with_env_var("SERVICES", "s3")
         .start()
