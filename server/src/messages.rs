@@ -459,20 +459,6 @@ async fn delete_message(
     }
     let s3_key: Option<String> = row.try_get("s3_key")?;
 
-    // The row is gone from the source of truth; object removal is
-    // best-effort (an orphaned object sits behind an unguessable key) and
-    // must not fail the already-committed delete.
-    if let Some(key) = s3_key.as_deref()
-        && let Err(e) = s3::delete_object(&state, key).await
-    {
-        tracing::warn!(
-            message_id,
-            key,
-            "message deleted but object removal failed: {}",
-            e.message
-        );
-    }
-
     // Same best-effort fan-out contract as send; a client that misses the
     // push reconciles on its next history page.
     if let Err(e) = crate::events::publish_to_channel(
@@ -490,6 +476,21 @@ async fn delete_message(
             message_id,
             "message deleted but fan-out failed: {e}"
         );
+    }
+
+    // Object removal is best-effort (an orphaned object sits behind an
+    // unguessable key) and nobody has to wait for it.
+    if let Some(key) = s3_key {
+        tokio::spawn(async move {
+            if let Err(e) = s3::delete_object(&state, &key).await {
+                tracing::warn!(
+                    message_id,
+                    key,
+                    "message deleted but object removal failed: {}",
+                    e.message
+                );
+            }
+        });
     }
 
     Ok(StatusCode::NO_CONTENT)

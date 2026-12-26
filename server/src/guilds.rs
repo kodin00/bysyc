@@ -37,7 +37,6 @@ use rand::distr::{Alphanumeric, SampleString};
 use crate::db::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::events;
-use crate::s3;
 use crate::session::Authed;
 
 pub fn router() -> Router<AppState> {
@@ -583,11 +582,10 @@ async fn delete_channel(
 
     require_owner(&state.pg, guild_id, me).await?;
 
-    // Collect S3 keys before the cascade: DELETE FROM channels cascades
-    // messages (and ON DELETE SET NULL severs the attachments' link) but
-    // never removes the S3 objects, so we best-effort delete them after.
-    let keys: Vec<String> = sqlx::query_scalar(
-        "SELECT s3_key FROM attachments \
+    // Collect the attachments before the cascade: deleting the channel takes
+    // its messages along, which leaves their attachments unclaimed.
+    let attachments: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, s3_key FROM attachments \
          WHERE message_id IN (SELECT id FROM messages WHERE channel_id = $1)",
     )
     .bind(channel_id)
@@ -599,21 +597,6 @@ async fn delete_channel(
         .execute(&state.pg)
         .await?;
 
-    // Best-effort object removal: the rows are gone (or their message
-    // links NULL), so a leftover object behind an unguessable key is the
-    // only consequence of a failure here. Never fail the request.
-    for key in &keys {
-        let key = key.as_str();
-        if let Err(e) = s3::delete_object(&state, key).await {
-            tracing::warn!(
-                channel_id,
-                key,
-                "channel deleted but object removal failed: {}",
-                e.message
-            );
-        }
-    }
-
     events::publish_to_accounts(
         &state.redis_events,
         &member_ids(&state.pg, guild_id).await?,
@@ -623,6 +606,9 @@ async fn delete_channel(
         },
     )
     .await?;
+    // Nobody waits for the object storage. What fails here is unclaimed, so
+    // the daily removal of those retries it.
+    tokio::spawn(async move { crate::attachments::discard(&state, attachments).await });
     tracing::info!(guild_id, channel_id, owner_id = me, "channel deleted");
     Ok(StatusCode::NO_CONTENT)
 }
