@@ -308,8 +308,9 @@ impl CryptoWorker {
                         m.remove_message(channel_id, target);
                     }
                     if show {
+                        let theirs = dto.sender_id != own_id;
                         m.append_message(dto);
-                        if !m.is_selected_channel(channel_id) {
+                        if theirs && !m.is_selected_channel(channel_id) {
                             m.unread.insert(channel_id);
                         }
                     }
@@ -1146,6 +1147,17 @@ mod tests {
             !f.engine()
                 .has_olm_session(BOB, &old_bob.engine.identity_key())
         );
+    }
+
+    /// Our own message echoes back after we moved on to another channel.
+    #[test]
+    fn only_what_others_say_makes_a_channel_unread() {
+        let bob = Peer::new(BOB);
+        let f = Fixture::new(&bob);
+        f.deliver(ME, DM, "mine");
+        assert!(f.main(|m| m.unread.is_empty()));
+        f.chat(&bob, DM, "his");
+        assert!(f.main(|m| m.unread.contains(&DM)));
     }
 
     #[test]
