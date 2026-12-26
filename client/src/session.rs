@@ -100,7 +100,14 @@ impl Sessions {
         if let Err(e) = net::publish_keys(&net, &local.store, &local.engine).await {
             eprintln!("bysyc: publishing keys failed, will retry: {e}");
         }
-        self.start(generation, account, token, local);
+        let store = Arc::clone(&local.store);
+        if !self.start(generation, account, token.clone(), local) {
+            // Cancelled meanwhile: don't come back signed in after a restart.
+            if let Some(home) = guard(&store).home() {
+                home.end_session(Some(&token));
+            }
+            let _ = net.logout().await;
+        }
         Ok(())
     }
 
@@ -193,13 +200,14 @@ impl Sessions {
         .await?
     }
 
-    /// Show the cached world, if any, and connect.
-    fn start(&self, generation: u64, account: LocalAccount, token: String, local: Local) {
+    /// Show the cached world, if any, and connect. `false` if the user has
+    /// cancelled in the meantime.
+    fn start(&self, generation: u64, account: LocalAccount, token: String, local: Local) -> bool {
         let Local { store, engine } = local;
         {
             let mut st = guard(&self.state);
             if st.ws_generation != generation {
-                return;
+                return false;
             }
             let (world, audio_input, audio_output) = {
                 let s = guard(&store);
@@ -233,6 +241,7 @@ impl Sessions {
             token,
         );
         self.ctx.request_repaint();
+        true
     }
 
     fn show_connecting(&self, status: &str) -> u64 {
@@ -585,13 +594,11 @@ mod tests {
     async fn cancelling_a_sign_in_discards_its_result() {
         let (stub, dir) = (Stub::start().await, Tmp::new("cancel"));
         let ann = client(&dir);
-        let signing_in = tokio::spawn({
-            let (ann, form) = (ann.clone(), stub.credentials("ann"));
-            async move { ann.sign_in(form).await }
-        });
-        eventually("start", || !signed_out(&ann)).await;
+        let generation = ann.show_connecting("Signing in…");
         guard(&ann.state).sign_out_local("");
-        signing_in.await.unwrap();
+        ann.try_sign_in(stub.credentials("ann"), generation)
+            .await
+            .unwrap();
         assert!(signed_out(&ann));
         assert!(ann.data.saved_session().unwrap().is_none());
         assert_eq!(stub.facts().token, None, "the unused token was revoked");
