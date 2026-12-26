@@ -20,7 +20,7 @@
 #![allow(dead_code)]
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bysyc_common::PROTOCOL_VERSION;
@@ -63,12 +63,34 @@ static ENV: OnceLock<EnvUrls> = OnceLock::new();
 /// unless a binary sets it before its first [`setup`].
 pub static GATEWAY_TIMING: OnceLock<ws::Timing> = OnceLock::new();
 
-/// The running containers. Held by the parked infra thread so `Drop` (which
-/// removes them) only runs at process exit — tests reuse one set.
-struct Containers {
-    _pg: testcontainers::ContainerAsync<GenericImage>,
-    _redis: testcontainers::ContainerAsync<GenericImage>,
-    _s3: testcontainers::ContainerAsync<GenericImage>,
+/// The running containers, held by the infra thread until the process exits.
+type Containers = [testcontainers::ContainerAsync<GenericImage>; 3];
+
+/// Asks the infra thread to remove the containers.
+static TEARDOWN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Set by the infra thread once they are gone.
+static TORN_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Runs when the test process exits, whether its tests passed or panicked:
+/// statics are never dropped, so nothing else would remove the containers.
+/// Only plain sleeping and atomics here; thread locals may be gone already.
+extern "C" fn remove_containers() {
+    TEARDOWN.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !TORN_DOWN.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Resolves when the test run is interrupted (Ctrl-C, or a time limit).
+async fn stop_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).expect("signal handler");
+    let mut interrupt = signal(SignalKind::interrupt()).expect("signal handler");
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
 }
 
 /// Start (once) and return the backing-service URLs.
@@ -93,12 +115,28 @@ fn env() -> &'static EnvUrls {
                 let _guard = rt.enter();
                 let timing = GATEWAY_TIMING.get_or_init(ws::Timing::default);
                 ws::start_event_bus_with(&urls.redis_url, 2, *timing);
+                // SAFETY: registers a function that takes nothing and does
+                // not unwind.
+                let registered = unsafe { libc::atexit(remove_containers) };
+                assert_eq!(registered, 0, "register container teardown");
                 tx.send(urls).expect("send env urls");
-                // Park forever: the runtime, the containers, and the bus
-                // workers stay alive until the process exits.
+                // The runtime, the containers, and the bus workers stay alive
+                // until the process exits.
                 rt.block_on(async move {
-                    let _containers = containers;
-                    std::future::pending::<()>().await;
+                    let interrupted = tokio::select! {
+                        _ = TEARDOWN.notified() => false,
+                        _ = stop_signal() => true,
+                    };
+                    let removals = containers.map(|c| tokio::spawn(c.rm()));
+                    for removal in removals {
+                        if let Ok(Err(e)) = removal.await {
+                            eprintln!("could not remove a test container: {e}");
+                        }
+                    }
+                    TORN_DOWN.store(true, Ordering::Release);
+                    if interrupted {
+                        std::process::exit(130);
+                    }
                 });
             })
             .expect("spawn infra thread");
@@ -149,11 +187,7 @@ async fn start_backing_services()
             redis_url,
             s3_endpoint,
         },
-        Containers {
-            _pg: pg,
-            _redis: redis,
-            _s3: s3,
-        },
+        [pg, redis, s3],
     ))
 }
 
@@ -236,7 +270,42 @@ pub async fn setup() -> Harness {
 /// [`setup`] with explicit auth limits.
 pub async fn setup_with(limits: AuthLimits) -> Harness {
     let env = env();
-    start(&env.database_url, &env.redis_url, limits).await
+    start(&env.database_url, &env.redis_url, &env.s3_endpoint, limits).await
+}
+
+/// [`setup`] with object storage that accepts connections and never answers.
+pub async fn setup_with_stalled_s3() -> Harness {
+    let env = env();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let s3 = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    start(
+        &env.database_url,
+        &env.redis_url,
+        &s3,
+        AuthLimits::from_env(),
+    )
+    .await
+}
+
+/// Environment for running the server binary on the shared services.
+pub fn server_env() -> Vec<(&'static str, String)> {
+    let env = env();
+    vec![
+        ("DATABASE_URL", env.database_url.clone()),
+        ("REDIS_URL", env.redis_url.clone()),
+        ("S3_ENDPOINT", env.s3_endpoint.clone()),
+        ("S3_ACCESS_KEY", "test".into()),
+        ("S3_SECRET_KEY", "test".into()),
+        ("TURN_SECRET", "t".repeat(32)),
+    ]
 }
 
 /// [`setup_with`] on an empty database of its own (and its own Redis database,
@@ -254,16 +323,21 @@ pub async fn setup_fresh(limits: AuthLimits) -> Harness {
         .expect("create database");
     let (server, _) = env.database_url.rsplit_once('/').expect("database name");
     let database_url = format!("{server}/fresh_{n}");
-    start(&database_url, &format!("{}/{n}", env.redis_url), limits).await
+    let redis_url = format!("{}/{n}", env.redis_url);
+    start(&database_url, &redis_url, &env.s3_endpoint, limits).await
 }
 
-async fn start(database_url: &str, redis_url: &str, limits: AuthLimits) -> Harness {
-    let env = env();
+async fn start(
+    database_url: &str,
+    redis_url: &str,
+    s3_endpoint: &str,
+    limits: AuthLimits,
+) -> Harness {
     let config = Config {
         database_url: database_url.to_owned(),
         redis_url: redis_url.to_owned(),
-        s3_endpoint: env.s3_endpoint.clone(),
-        s3_public_endpoint: env.s3_endpoint.clone(),
+        s3_endpoint: s3_endpoint.to_owned(),
+        s3_public_endpoint: s3_endpoint.to_owned(),
         s3_access_key: "test".into(),
         s3_secret_key: "test".into(),
         s3_bucket: "bysyc".into(),
@@ -536,6 +610,22 @@ pub async fn guild(state: &AppState, members: &[i64]) -> Guild {
     Guild { id, text, voice }
 }
 
+/// Wait until `n` statements of this database are waiting for a lock.
+pub async fn lock_waiters(pg: &sqlx::PgPool, n: i64) {
+    let waiting = "SELECT COUNT(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sqlx::query_scalar::<_, i64>(waiting)
+        .fetch_one(pg)
+        .await
+        .expect("waiting")
+        < n
+    {
+        assert!(Instant::now() < deadline, "nobody waits for the lock");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // REST calls
 // ---------------------------------------------------------------------------
@@ -592,7 +682,11 @@ pub struct Gateway {
 
 impl Gateway {
     pub async fn open(h: &Harness, token: &str) -> Self {
-        let url = format!("{}?token={token}&protocol={PROTOCOL_VERSION}", h.ws_url);
+        Self::open_at(&h.ws_url, token).await
+    }
+
+    pub async fn open_at(ws_url: &str, token: &str) -> Self {
+        let url = format!("{ws_url}?token={token}&protocol={PROTOCOL_VERSION}");
         let (ws, _) = tokio_tungstenite::connect_async(url)
             .await
             .expect("ws connect");
@@ -633,6 +727,11 @@ impl Gateway {
         })
         .await
         .expect("nothing arrived in time")
+    }
+
+    /// The next event; the connection must still be open.
+    pub async fn event(&mut self) -> WsServerBody {
+        self.wait_for(Some).await
     }
 
     /// The next event `pick` returns something for; others are skipped.

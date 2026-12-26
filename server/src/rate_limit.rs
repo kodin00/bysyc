@@ -7,16 +7,23 @@
 //!   login together, `AUTH_RATE_PER_MIN` a minute. IPv6 sources share one
 //!   budget per /64, the smallest block an ISP hands to one customer.
 //! - **Per username** ([`AuthLimits::allow_login`]): sign-in attempts for one
-//!   username, whatever address they come from. An address that signed in to
-//!   that Account before is exempt, so exhausting the budget from elsewhere
-//!   cannot keep the Account's holder out; everyone else waits at most a
-//!   minute.
+//!   username, whatever address they come from. Once it is spent, an address
+//!   that made no attempt within the window may still make one, out of a small
+//!   reserve, so a few busy addresses cannot keep the Account's holder out of
+//!   a new place.
+//!
+//! An address that signed in to the Account before ([`is_known`]) is exempt
+//! from the second budget. Those are kept in Redis, so they hold across
+//! restarts and replicas.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use redis::aio::ConnectionManager;
+use sha2::{Digest, Sha256};
 
 /// Sliding window length: the "per minute" in `AUTH_RATE_PER_MIN`.
 const WINDOW: Duration = Duration::from_secs(60);
@@ -25,8 +32,15 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// signed in to that Account before.
 const LOGINS_PER_USERNAME: usize = 10;
 
-/// How long an address keeps its exemption after a successful sign-in.
-const KNOWN_ADDRESS_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Attempts per username per [`WINDOW`] beyond [`LOGINS_PER_USERNAME`], one
+/// each for addresses with no attempt inside the window.
+const RESERVED_LOGINS: usize = 5;
+
+/// How long an address stays known after its last sign-in to the Account.
+const KNOWN_ADDRESS_TTL_SECS: u64 = 90 * 24 * 60 * 60;
+
+/// Known addresses kept per Account, the most recently used ones.
+const MAX_KNOWN_ADDRESSES: isize = 20;
 
 /// Upper bound on tracked buckets per limiter. A flood of distinct keys can't
 /// grow the map without limit: at capacity, expired buckets are dropped, and
@@ -109,8 +123,9 @@ pub struct AuthLimits {
     pub trusted_proxy_hops: usize,
     by_address: RateLimiter<IpAddr>,
     by_username: RateLimiter<String>,
-    /// (username, address) pairs that signed in successfully.
-    known: RateLimiter<(String, IpAddr)>,
+    reserve: RateLimiter<String>,
+    /// Admitted attempts per (username, address), to tell who is new.
+    attempts: RateLimiter<(String, IpAddr)>,
 }
 
 impl AuthLimits {
@@ -119,7 +134,9 @@ impl AuthLimits {
             trusted_proxy_hops,
             by_address: RateLimiter::new(per_address, WINDOW),
             by_username: RateLimiter::new(LOGINS_PER_USERNAME, WINDOW),
-            known: RateLimiter::new(1, KNOWN_ADDRESS_TTL),
+            reserve: RateLimiter::new(RESERVED_LOGINS, WINDOW),
+            // Never the limit: a username admits no more than this in total.
+            attempts: RateLimiter::new(LOGINS_PER_USERNAME + RESERVED_LOGINS, WINDOW),
         }
     }
 
@@ -141,17 +158,78 @@ impl AuthLimits {
         self.by_address.check(&bucket(ip))
     }
 
+    /// Whether an address that is not known for `username` may try to sign in.
     pub fn allow_login(&self, username: &str, ip: Option<IpAddr>) -> bool {
-        let known = ip.is_some_and(|ip| self.known.seen(&(username.to_owned(), bucket(ip))));
-        known || self.by_username.check(&username.to_owned())
-    }
-
-    /// Remember that `ip` signed in to `username`.
-    pub fn login_succeeded(&self, username: &str, ip: Option<IpAddr>) {
-        if let Some(ip) = ip {
-            self.known.check(&(username.to_owned(), bucket(ip)));
+        let username = username.to_owned();
+        let source = ip.map(|ip| (username.clone(), bucket(ip)));
+        let is_new = source.as_ref().is_some_and(|s| !self.attempts.seen(s));
+        let allowed =
+            self.by_username.check(&username) || (is_new && self.reserve.check(&username));
+        if allowed && let Some(source) = source {
+            self.attempts.check(&source);
         }
+        allowed
     }
+}
+
+/// Redis key and member for one address of one Account: a sorted set scored
+/// by the time of the last sign-in. The address is hashed together with the
+/// username, so equal addresses are not visible as such across Accounts; an
+/// IPv4 address can still be found by trying them all.
+fn known_entry(username: &str, ip: IpAddr) -> (String, String) {
+    let digest = Sha256::digest(format!("{username}|{}", bucket(ip)));
+    (format!("known:{username}"), hex::encode(digest))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs()
+}
+
+/// Whether `ip` signed in to `username` within [`KNOWN_ADDRESS_TTL_SECS`].
+pub async fn is_known(
+    redis: &ConnectionManager,
+    username: &str,
+    ip: Option<IpAddr>,
+) -> redis::RedisResult<bool> {
+    let Some(ip) = ip else { return Ok(false) };
+    let (key, member) = known_entry(username, ip);
+    let last: Option<f64> = redis::cmd("ZSCORE")
+        .arg(key)
+        .arg(member)
+        .query_async(&mut redis.clone())
+        .await?;
+    Ok(last.is_some_and(|at| at as u64 + KNOWN_ADDRESS_TTL_SECS > unix_now()))
+}
+
+/// Remember that `ip` just signed in to `username`.
+pub async fn remember(
+    redis: &ConnectionManager,
+    username: &str,
+    ip: Option<IpAddr>,
+) -> redis::RedisResult<()> {
+    let Some(ip) = ip else { return Ok(()) };
+    let (key, member) = known_entry(username, ip);
+    redis::pipe()
+        .atomic()
+        .cmd("ZADD")
+        .arg(&key)
+        .arg(unix_now())
+        .arg(member)
+        .ignore()
+        .cmd("ZREMRANGEBYRANK")
+        .arg(&key)
+        .arg(0)
+        .arg(-MAX_KNOWN_ADDRESSES - 1)
+        .ignore()
+        .cmd("EXPIRE")
+        .arg(&key)
+        .arg(KNOWN_ADDRESS_TTL_SECS)
+        .ignore()
+        .query_async(&mut redis.clone())
+        .await
 }
 
 /// The address a budget is keyed on: IPv4 as is, IPv6 cut to its /64.
@@ -215,18 +293,21 @@ mod tests {
     }
 
     #[test]
-    fn username_budget_spans_addresses_but_spares_known_ones() {
+    fn a_spent_username_budget_still_admits_new_addresses() {
         let limits = AuthLimits::new(5, 0);
-        let home = Some(ip("198.51.100.7"));
-        assert!(limits.allow_login("alice", home));
-        limits.login_succeeded("alice", home);
-        let mut allowed = 0;
-        for n in 0..50 {
-            allowed +=
-                usize::from(limits.allow_login("alice", Some(ip(&format!("203.0.113.{n}")))));
+        let at = |n: u8| Some(ip(&format!("203.0.113.{n}")));
+        // Two addresses keep trying: together they get the shared budget.
+        let admitted = (0..100)
+            .filter(|n| limits.allow_login("alice", at(n % 2)))
+            .count();
+        assert_eq!(admitted, LOGINS_PER_USERNAME);
+        // Each address that is new gets one attempt, not a second.
+        for n in 10..10 + RESERVED_LOGINS as u8 {
+            assert!(limits.allow_login("alice", at(n)));
+            assert!(!limits.allow_login("alice", at(n)));
         }
-        assert_eq!(allowed, LOGINS_PER_USERNAME - 1);
-        assert!(limits.allow_login("alice", home), "known address exempt");
-        assert!(limits.allow_login("bob", Some(ip("203.0.113.1"))));
+        // The reserve is finite, and per username.
+        assert!(!limits.allow_login("alice", at(99)));
+        assert!(limits.allow_login("bob", at(1)));
     }
 }

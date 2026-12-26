@@ -26,6 +26,10 @@
 //!    written with `encrypted = false` and an empty nonce (nothing to
 //!    derive a content key from); messages claim them exactly like
 //!    ciphertext attachments.
+//!
+//! An attachment no message has claimed is removed, row and object, once it is
+//! a day old ([`remove_unclaimed`]), and an account can only have so many of
+//! them at a time ([`reserve`]).
 
 use std::time::Duration;
 
@@ -56,6 +60,14 @@ const MAX_NONCE_CHARS: usize = 128;
 /// Random chars in a server-assigned image name (`img_` prefix and `.webp`
 /// suffix excluded). 62^12 ≈ 2^71 — plenty for "not the original name".
 const IMAGE_NAME_RAND_CHARS: usize = 12;
+
+/// Attachments one account may have waiting to be sent, and their total size
+/// in multiples of the size cap for one.
+const MAX_UNCLAIMED: i64 = 50;
+const MAX_UNCLAIMED_SIZES: i64 = 10;
+
+/// How long [`remove_unclaimed`] keeps a row locked for its object to go.
+const REMOVAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -99,29 +111,104 @@ async fn create_attachment(
     // leaves no dangling attachment record pointing at an unsigned key.
     let upload_url = s3::presign_put(&state, &s3_key, req.size, UPLOAD_URL_TTL).await?;
 
-    let row = sqlx::query(
-        "INSERT INTO attachments(name, size, nonce, s3_key, uploader_id) \
-                           VALUES ($1, $2, $3, $4, $5) RETURNING id",
-    )
-    .bind(&req.name)
-    .bind(req.size)
-    .bind(&req.nonce)
-    .bind(&s3_key)
-    .bind(me)
-    .fetch_one(&state.pg)
-    .await?;
-    let id: i64 = sqlx::Row::try_get(&row, "id")?;
+    let mut attachment = AttachmentMeta {
+        id: 0,
+        name: req.name,
+        size: req.size,
+        nonce: req.nonce,
+        encrypted: true,
+    };
+    attachment.id = reserve(&state, me, &attachment, &s3_key).await?;
 
     Ok(Json(CreateAttachmentResponse {
-        attachment: AttachmentMeta {
-            id,
-            name: req.name,
-            size: req.size,
-            nonce: req.nonce,
-            encrypted: true,
-        },
+        attachment,
         upload_url,
     }))
+}
+
+/// Insert the row for a new attachment of `uploader` and return its id,
+/// unless too much of theirs is waiting to be sent already.
+async fn reserve(
+    state: &AppState,
+    uploader: i64,
+    attachment: &AttachmentMeta,
+    s3_key: &str,
+) -> ApiResult<i64> {
+    let max_bytes = state.config.attachment_max_bytes as i64 * MAX_UNCLAIMED_SIZES;
+    let mut tx = state.pg.begin().await?;
+    crate::keys::lock_account(&mut tx, uploader).await?;
+    let id: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO attachments(name, size, nonce, s3_key, uploader_id, encrypted) \
+         SELECT $1, $2, $3, $4, $5, $6 \
+         FROM (SELECT COUNT(*) AS waiting, COALESCE(SUM(size), 0) AS bytes \
+               FROM attachments WHERE uploader_id = $5 AND message_id IS NULL) unclaimed \
+         WHERE waiting < $7 AND bytes + $2 <= $8 \
+         RETURNING id",
+    )
+    .bind(&attachment.name)
+    .bind(attachment.size)
+    .bind(&attachment.nonce)
+    .bind(s3_key)
+    .bind(uploader)
+    .bind(attachment.encrypted)
+    .bind(MAX_UNCLAIMED)
+    .bind(max_bytes)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    id.ok_or_else(|| ApiError::rate_limited("too many uploads are waiting to be sent"))
+}
+
+/// Remove attachments that belong to no message (any more): each object, then
+/// its row. A row whose object could not be removed stays for
+/// [`remove_unclaimed`].
+pub(crate) async fn discard(state: &AppState, attachments: Vec<(i64, String)>) {
+    for (id, s3_key) in attachments {
+        if let Err(e) = s3::delete_object(state, &s3_key).await {
+            tracing::warn!(id, "attachment object removal failed: {}", e.message);
+            continue;
+        }
+        if let Err(e) = sqlx::query("DELETE FROM attachments WHERE id = $1 AND message_id IS NULL")
+            .bind(id)
+            .execute(&state.pg)
+            .await
+        {
+            tracing::warn!(id, "attachment row removal failed: {e:#}");
+        }
+    }
+}
+
+/// Remove attachments that no message has claimed within a day.
+///
+/// Each one is locked while its object goes, so a message cannot claim it
+/// halfway, and processes running this at the same time share the work.
+pub async fn remove_unclaimed(state: &AppState) -> ApiResult<()> {
+    let mut last = 0i64;
+    loop {
+        let mut tx = state.pg.begin().await?;
+        let next: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, s3_key FROM attachments \
+             WHERE message_id IS NULL AND created_at < now() - interval '24 hours' AND id > $1 \
+             ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(last)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((id, s3_key)) = next else {
+            return Ok(());
+        };
+        last = id;
+        // On failure the row stays, and the next run tries again.
+        let removal = tokio::time::timeout(REMOVAL_TIMEOUT, s3::delete_object(state, &s3_key));
+        if matches!(removal.await, Ok(Ok(()))) {
+            sqlx::query("DELETE FROM attachments WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!(id, "removed an unclaimed attachment");
+        }
+    }
 }
 
 /// WebP container check: `RIFF` magic at bytes 0..4 and the `WEBP` FourCC
@@ -157,62 +244,32 @@ async fn upload_image(
 
     // Server-assigned name only: the uploader's original file name must
     // not leak into storage, the database, or other members' clients.
-    let name = format!(
-        "img_{}.webp",
-        Alphanumeric.sample_string(&mut rand::rng(), IMAGE_NAME_RAND_CHARS)
-    );
-    // No client-side key derivation for plaintext bytes; the column is
-    // plain TEXT NOT NULL, and '' satisfies it (the 1..128-char check
-    // above applies to the ciphertext flow's request body only).
-    let nonce = String::new();
-    let size = body.len() as i64;
+    let mut attachment = AttachmentMeta {
+        id: 0,
+        name: format!(
+            "img_{}.webp",
+            Alphanumeric.sample_string(&mut rand::rng(), IMAGE_NAME_RAND_CHARS)
+        ),
+        size: body.len() as i64,
+        // No client-side key derivation for plaintext bytes; the column is
+        // plain TEXT NOT NULL, and '' satisfies it (the 1..128-char check
+        // above applies to the ciphertext flow's request body only).
+        nonce: String::new(),
+        encrypted: false,
+    };
 
     // Same key shape as the ciphertext path: unguessable, and only this
     // server can mint URLs for it.
     let s3_key = format!("att/{}", Alphanumeric.sample_string(&mut rand::rng(), 32));
-    s3::put_object(&state, &s3_key, body).await?;
+    // The row comes first: it holds the uploader to the limits before anything
+    // is stored, and no object is ever without one.
+    attachment.id = reserve(&state, me, &attachment, &s3_key).await?;
+    if let Err(e) = s3::put_object(&state, &s3_key, body).await {
+        discard(&state, vec![(attachment.id, s3_key)]).await;
+        return Err(e);
+    }
 
-    let row = sqlx::query(
-        "INSERT INTO attachments(name, size, nonce, s3_key, uploader_id, encrypted) \
-           VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-    )
-    .bind(&name)
-    .bind(size)
-    .bind(&nonce)
-    .bind(&s3_key)
-    .bind(me)
-    .bind(false)
-    .fetch_one(&state.pg)
-    .await;
-    let row = match row {
-        Ok(r) => r,
-        Err(e) => {
-            // The object is already in storage; if the row INSERT failed we
-            // must not leave an orphaned object behind an unindexed key.
-            // Best-effort cleanup, then surface a generic database error;
-            // the raw sqlx error never reaches the response body.
-            tracing::error!(key = %s3_key, "db error: {e:#}");
-            if let Err(del) = s3::delete_object(&state, &s3_key).await {
-                tracing::warn!(
-                    key = %s3_key,
-                    "image stored but object removal failed: {}",
-                    del.message
-                );
-            }
-            return Err(ApiError::internal("database error"));
-        }
-    };
-    let id: i64 = sqlx::Row::try_get(&row, "id")?;
-
-    Ok(Json(ImageUploadResponse {
-        attachment: AttachmentMeta {
-            id,
-            name,
-            size,
-            nonce,
-            encrypted: false,
-        },
-    }))
+    Ok(Json(ImageUploadResponse { attachment }))
 }
 
 /// GET /attachments/{id}/download-url: short-lived presigned GET.

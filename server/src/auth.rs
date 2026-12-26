@@ -18,7 +18,7 @@ use bysyc_common::protocol::{
 use crate::db::{self, AppState};
 use crate::error::{ApiError, ApiResult};
 use crate::passwd;
-use crate::rate_limit::AuthLimits;
+use crate::rate_limit::{self, AuthLimits};
 use crate::session::{self, Authed, Session};
 
 /// Body cap on register and login: bounds what gets parsed and hashed for a
@@ -121,6 +121,7 @@ fn valid_username(username: &str) -> bool {
 
 async fn register(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<RegisterRequest>,
 ) -> ApiResult<Json<TokenResponse>> {
     if !valid_username(&req.username) {
@@ -219,6 +220,7 @@ async fn register(
     );
 
     let info = account_info(row);
+    rate_limit::remember(&state.redis, &info.username, caller.ip).await?;
     let token = session::create(&state.redis, info.id, &info).await?;
     Ok(Json(TokenResponse {
         token,
@@ -238,7 +240,8 @@ async fn login(
     if !valid_username(&req.username) {
         return Err(invalid());
     }
-    if !caller.limits.allow_login(&req.username, caller.ip) {
+    let known = rate_limit::is_known(&state.redis, &req.username, caller.ip).await?;
+    if !known && !caller.limits.allow_login(&req.username, caller.ip) {
         return Err(too_many_attempts());
     }
     let row: Option<(i64, String, String, Option<String>, i64, bool)> = sqlx::query_as(
@@ -259,7 +262,7 @@ async fn login(
         tracing::info!(account_id = id, "login failed: wrong password");
         return Err(invalid());
     }
-    caller.limits.login_succeeded(&username, caller.ip);
+    rate_limit::remember(&state.redis, &username, caller.ip).await?;
 
     tracing::info!(account_id = id, "login ok");
     let info = AccountInfo {

@@ -72,8 +72,8 @@ forwards. Three topic families:
 - `chan:{id}` (channel events): messages, typing, voice state, for
   every channel the account can read.
 - `ctl:{id}` (instructions to the gateway, never forwarded): session
-  ended, newer connection opened, channel access revoked. They act on
-  live connections in whichever server process holds them.
+  ended, newer connection opened, channel access granted or revoked. They
+  act on live connections in whichever server process holds them.
 
 A small pool of shared subscriber workers (`WS_EVENT_WORKERS`, default
 4, spawned once in `main`) owns every Redis subscription in the
@@ -87,6 +87,33 @@ too far, or whose worker lost its Redis connection, is closed; the client
 reconnects to a fresh `Ready` and backfills via
 `GET /channels/{id}/messages`. Detail: `server/src/ws.rs`,
 `server/src/events.rs`.
+
+When an account gains a channel, the event that says so is published
+first and the grant right behind it. On the grant, the connection
+subscribes to the channel, reads what was stored there in the meantime
+from Postgres, and holds the channel's live events until everything
+published up to that read has come through. Then it forwards both, each
+message once and after the session key that opens it. The request that
+granted the channel does not wait for any of this. If a step fails, the
+connection is closed as one that missed events.
+
+## Background work
+
+Every server process runs these jobs, at start and then periodically;
+several processes can run them side by side (`server/src/background.rs`):
+
+- every 30 seconds, participants whose gateway connection is no longer
+  their account's live one are taken out of their Calls, which is how a
+  Call recovers from a server process that died;
+- every hour, attachments no message has claimed within 24 hours are
+  removed, object and row.
+
+A request that changes something runs to its end even if its caller
+disconnects, so what is stored is also announced.
+
+On SIGTERM or SIGINT the server stops accepting connections, finishes the
+requests in progress, closes every gateway connection with code `1012`
+and clears its presence and Calls. It takes at most 8 seconds.
 
 ## Voice (mesh WebRTC + TURN)
 

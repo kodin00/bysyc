@@ -5,10 +5,10 @@ mod common;
 
 use base64::Engine as _;
 use bysyc_common::PROTOCOL_VERSION;
-use bysyc_server::{AuthLimits, boot, bootstrap, passwd, session};
+use bysyc_server::{AuthLimits, boot, bootstrap, passwd, rate_limit, session};
 use common::{
-    Gateway, IDENTITY_KEY, account, befriend, call, dm, guild, login, mint_invite, setup,
-    setup_fresh, setup_with, sign_in, unique_name,
+    Gateway, IDENTITY_KEY, account, befriend, call, dm, guild, lock_waiters, login, mint_invite,
+    setup, setup_fresh, setup_with, sign_in, unique_name,
 };
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -64,16 +64,7 @@ async fn simultaneous_first_registrations_make_one_admin() {
             call("POST", url, "", Some(body)).await
         });
     }
-    let waiting = "SELECT COUNT(*) FROM pg_stat_activity \
-                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
-    while sqlx::query_scalar::<_, i64>(waiting)
-        .fetch_one(&gate)
-        .await
-        .expect("waiting")
-        < 3
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    lock_waiters(&gate, 3).await;
     held.commit().await.expect("release");
     let admins = registrations
         .join_all()
@@ -119,7 +110,8 @@ async fn migrations_upgrade_a_populated_database() {
     let g = guild(&h.state, &[a.id]).await;
     sqlx::raw_sql(
         "ALTER TABLE voice_participants DROP COLUMN conn_id; \
-         DELETE FROM schema_migrations WHERE version = 5;",
+         DROP INDEX idx_attachments_unclaimed; \
+         DELETE FROM schema_migrations WHERE version >= 5;",
     )
     .execute(&h.state.pg)
     .await
@@ -170,19 +162,74 @@ async fn username_budget_spans_addresses_and_spares_the_holder() {
     let body = registration(&name, "correct horse", &code);
     let (status, _) = auth_from(&h.base_url, "register", "x", home, body).await;
     assert_eq!(status, 200);
-    let (status, _) = auth_from(&h.base_url, "login", "x", home, right.clone()).await;
-    assert_eq!(status, 200);
 
-    let mut statuses = Vec::new();
-    for n in 0..12 {
-        let ip = format!("203.0.113.{n}");
-        let (status, _) = auth_from(&h.base_url, "login", "x", &ip, wrong.clone()).await;
-        statuses.push(status);
+    // A restart in between: known addresses outlive the process.
+    let h = setup_with(AuthLimits::new(1000, 1)).await;
+    let login = async |ip: &str, body: &Value| {
+        auth_from(&h.base_url, "login", "x", ip, body.clone())
+            .await
+            .0
+    };
+    // Two addresses keep the shared budget spent.
+    let mut refused = 0;
+    for n in 0..16 {
+        let ip = format!("203.0.113.{}", n % 2);
+        refused += usize::from(login(&ip, &wrong).await == 429);
     }
-    assert_eq!(statuses.first(), Some(&401));
-    assert_eq!(statuses.last(), Some(&429));
-    let (status, _) = auth_from(&h.base_url, "login", "x", home, right).await;
-    assert_eq!(status, 200, "the holder's usual address still gets in");
+    assert_eq!(refused, 6);
+    assert_eq!(login("198.51.100.77", &right).await, 200, "a new place");
+    // Many addresses use up the reserve as well.
+    for n in 10..15 {
+        login(&format!("203.0.113.{n}"), &wrong).await;
+    }
+    assert_eq!(login("198.51.100.78", &right).await, 429);
+    for ip in [home, "198.51.100.77"] {
+        assert_eq!(login(ip, &right).await, 200, "{ip} signed in before");
+    }
+
+    let known: Vec<String> = redis::cmd("ZRANGE")
+        .arg(format!("known:{name}"))
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut h.state.redis.clone())
+        .await
+        .expect("known addresses");
+    assert_eq!(known.len(), 2);
+    assert!(known.iter().all(|entry| !entry.contains("198.51")));
+}
+
+#[tokio::test]
+async fn known_addresses_are_bounded() {
+    let h = setup().await;
+    let name = unique_name("roaming");
+    let ip = |n: u8| Some(std::net::IpAddr::from([192, 0, 2, n]));
+    let mut redis = h.state.redis.clone();
+    // Sign-ins of the past, oldest first.
+    for n in 0..30 {
+        rate_limit::remember(&redis, &name, ip(n))
+            .await
+            .expect("remember");
+        redis::pipe()
+            .cmd("ZUNIONSTORE")
+            .arg(format!("known:{name}"))
+            .arg(1)
+            .arg(format!("known:{name}"))
+            .arg("WEIGHTS")
+            .arg(0.9999)
+            .query_async::<()>(&mut redis)
+            .await
+            .expect("age");
+    }
+    let mut known = Vec::new();
+    for n in 0..30 {
+        if rate_limit::is_known(&redis, &name, ip(n))
+            .await
+            .expect("lookup")
+        {
+            known.push(n);
+        }
+    }
+    assert_eq!(known, (10..30).collect::<Vec<u8>>());
 }
 
 #[tokio::test]
@@ -429,4 +476,34 @@ async fn second_sign_in_takes_over() {
     };
     assert_eq!(call("POST", url.clone(), &a.token, body()).await.0, 401);
     assert_eq!(call("POST", url, &token, body()).await.0, 200);
+}
+
+/// A device that is being replaced cannot put its identity key back, even when
+/// its request was already under way.
+#[tokio::test]
+async fn a_replaced_device_cannot_set_the_identity() {
+    let h = setup().await;
+    let a = account(&h.state, "swap").await;
+    let mut held = h.state.pg.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE")
+        .bind(a.id)
+        .execute(&mut *held)
+        .await
+        .expect("lock");
+    let url = format!("{}/keys/identity", h.base_url);
+    let body = json!({"identity_key": key(1)});
+    let old = tokio::spawn({
+        let token = a.token.clone();
+        async move { call("PUT", url, &token, Some(body)).await.0 }
+    });
+    lock_waiters(&h.state.pg, 1).await;
+    sign_in(&h.state, a.id, &a.username).await;
+    held.commit().await.expect("release");
+    assert_eq!(old.await.expect("request"), 401);
+    let stored: String = sqlx::query_scalar("SELECT identity_key FROM accounts WHERE id = $1")
+        .bind(a.id)
+        .fetch_one(&h.state.pg)
+        .await
+        .expect("key");
+    assert_eq!(stored, IDENTITY_KEY);
 }
