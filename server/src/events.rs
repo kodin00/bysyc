@@ -28,9 +28,16 @@ pub enum Control {
     SessionEnded { session: String },
     /// Connection `conn` is now the account's live one: older ones close.
     Connected { conn: String },
+    /// The account gained access to these channels: start forwarding their
+    /// events, beginning with every message after id `since`. Publish the
+    /// event that tells the client about the channels first.
+    ChannelsGranted { channels: Vec<i64>, since: i64 },
     /// The account lost access to these channels: stop forwarding their
     /// events at once.
     ChannelsRevoked { channels: Vec<i64> },
+    /// Published by connection `conn` to itself: whatever was published
+    /// before this has reached it.
+    CaughtUp { conn: String, ticket: u64 },
 }
 
 /// The Redis topic and payload for one [`Control`] message, for callers that

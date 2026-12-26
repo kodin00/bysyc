@@ -10,6 +10,8 @@
 //! - WS events fan out once the mutation has landed; the guild member
 //!   fan-out goes through [`crate::events`] — one serialized payload, one
 //!   pipelined Redis round trip.
+//! - Whoever gains a channel gets a [`Control::ChannelsGranted`] right behind
+//!   the event announcing it, so nothing sent there afterwards is missed.
 //!
 //! Semantics pinned for v1:
 //! - Channel create/delete and everything about Guild Invites are Owner-only;
@@ -36,7 +38,7 @@ use rand::distr::{Alphanumeric, SampleString};
 
 use crate::db::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::events;
+use crate::events::{self, Control};
 use crate::session::Authed;
 
 pub fn router() -> Router<AppState> {
@@ -293,6 +295,14 @@ async fn create_guild(
         members: Vec::new(),
     };
     fill_members(&state, std::slice::from_mut(&mut guild)).await?;
+    let granted = Control::ChannelsGranted {
+        channels: vec![text_id, voice_id],
+        since: 0,
+    };
+    events::FanOut::new()
+        .control(me, &granted)
+        .flush(&state.redis_events)
+        .await?;
     Ok(Json(guild))
 }
 
@@ -359,12 +369,14 @@ async fn join_guild(
 ) -> ApiResult<Json<GuildInfo>> {
     // One query resolves the invite's guild, whether we are already a
     // member (idempotent rejoin), and our own brief columns for the
-    // MemberJoined fan-out below.
-    let lookup: Option<(i64, bool, String, Option<String>)> = sqlx::query_as(
+    // MemberJoined fan-out below. The newest message id is from before the
+    // join: what comes after it is the joiner's to receive.
+    let lookup: Option<(i64, bool, String, Option<String>, i64)> = sqlx::query_as(
         "SELECT i.guild_id, \
                 EXISTS(SELECT 1 FROM guild_members m \
                        WHERE m.guild_id = i.guild_id AND m.account_id = $2), \
-                a.username, a.identity_key \
+                a.username, a.identity_key, \
+                (SELECT COALESCE(MAX(id), 0) FROM messages) \
          FROM guild_invites i JOIN accounts a ON a.id = $2 \
          WHERE i.code = $1",
     )
@@ -372,7 +384,7 @@ async fn join_guild(
     .bind(me)
     .fetch_optional(&state.pg)
     .await?;
-    let Some((guild_id, already_member, username, identity_key)) = lookup else {
+    let Some((guild_id, already_member, username, identity_key, since)) = lookup else {
         return Err(ApiError::bad(
             ErrorCode::InvalidInvite,
             "unknown invite code",
@@ -429,6 +441,10 @@ async fn join_guild(
         online: online?,
     };
 
+    let granted = Control::ChannelsGranted {
+        channels: guild.channels.iter().map(|c| c.id).collect(),
+        since,
+    };
     // Members from *before* this join get MemberJoined; I get GuildJoined —
     // one batch, one round trip, each payload serialized once.
     events::FanOut::new()
@@ -445,6 +461,7 @@ async fn join_guild(
                 guild: guild.clone(),
             },
         )
+        .control(me, &granted)
         .flush(&state.redis_events)
         .await?;
     tracing::info!(guild_id, account_id = me, "guild joined");
@@ -498,7 +515,7 @@ async fn leave_guild(
     // The revocation goes first, so nothing published to these channels from
     // here on reaches the leaver.
     events::FanOut::new()
-        .control(me, &events::Control::ChannelsRevoked { channels })
+        .control(me, &Control::ChannelsRevoked { channels })
         .accounts(
             &remaining,
             WsServerBody::MemberLeft {
@@ -552,15 +569,20 @@ async fn create_channel(
         kind: req.kind,
         name: req.name,
     };
-    events::publish_to_accounts(
-        &state.redis_events,
-        &member_ids(&state.pg, guild_id).await?,
-        WsServerBody::ChannelCreated {
-            guild_id,
-            channel: channel.clone(),
-        },
-    )
-    .await?;
+    let members = member_ids(&state.pg, guild_id).await?;
+    let granted = Control::ChannelsGranted {
+        channels: vec![channel_id],
+        since: 0,
+    };
+    let created = WsServerBody::ChannelCreated {
+        guild_id,
+        channel: channel.clone(),
+    };
+    let mut fan_out = events::FanOut::new().accounts(&members, created);
+    for member in members {
+        fan_out = fan_out.control(member, &granted);
+    }
+    fan_out.flush(&state.redis_events).await?;
     tracing::info!(guild_id, channel_id, owner_id = me, "channel created");
     Ok(Json(channel))
 }
@@ -749,33 +771,64 @@ async fn open_dm(
     }
 
     let (a, b) = (me.min(peer_id), me.max(peer_id));
-    let channel_id = find_or_create_dm(&state.pg, a, b).await?;
+    let (channel_id, created) = find_or_create_dm(&state.pg, a, b).await?;
 
-    let dm_peer = AccountBrief {
-        id: peer_id,
-        online: is_online(&state, peer_id).await?,
-        username: peer_username,
-        identity_key: peer_identity_key.unwrap_or_default(),
+    let brief = |(id, username, identity_key): BriefRow| AccountBrief {
+        id,
+        username,
+        identity_key: identity_key.unwrap_or_default(),
+        online: false,
     };
-    Ok(Json(DmChannel {
-        // DM channels are always reported as kind Dm with the peer's
-        // username as the synthesized name; the backing channels row is
-        // guild_id NULL, kind 'text'.
+    let my_row: BriefRow = sqlx::query_as(BRIEF_SQL)
+        .bind(me)
+        .fetch_one(&state.pg)
+        .await?;
+    let mut briefs = [
+        brief(my_row),
+        brief((peer_id, peer_username, peer_identity_key)),
+    ];
+    crate::ws::stamp_presence(&state.redis, briefs.iter_mut()).await;
+    let [my_brief, peer_brief] = briefs;
+    let mine = dm_with(channel_id, peer_brief);
+    if created {
+        let theirs = dm_with(channel_id, my_brief);
+        let granted = Control::ChannelsGranted {
+            channels: vec![channel_id],
+            since: 0,
+        };
+        events::FanOut::new()
+            .account(me, WsServerBody::DmOpened { dm: mine.clone() })
+            .control(me, &granted)
+            .account(peer_id, WsServerBody::DmOpened { dm: theirs })
+            .control(peer_id, &granted)
+            .flush(&state.redis_events)
+            .await?;
+        tracing::info!(channel_id, "dm opened");
+    }
+    Ok(Json(mine))
+}
+
+/// A DM as the other side of `peer` sees it. DM channels are always reported
+/// as kind Dm with the peer's username as the synthesized name; the backing
+/// channels row is guild_id NULL, kind 'text'.
+fn dm_with(channel_id: i64, peer: AccountBrief) -> DmChannel {
+    DmChannel {
         channel: ChannelInfo {
             id: channel_id,
             guild_id: None,
             kind: ChannelKind::Dm,
-            name: dm_peer.username.clone(),
+            name: peer.username.clone(),
         },
-        peer: dm_peer,
-    }))
+        peer,
+    }
 }
 
-/// Idempotent DM lookup: reuse the pair's existing channel, else create the
-/// channels row (guild_id NULL, kind 'text') plus the dm_channels row in one
-/// transaction. A concurrent opener that wins on UNIQUE(a,b) makes our
-/// surplus channels row roll back and their channel id is used instead.
-async fn find_or_create_dm(pool: &sqlx::PgPool, a: i64, b: i64) -> ApiResult<i64> {
+/// The pair's DM channel, and whether this call created it. Idempotent: reuse
+/// the pair's existing channel, else create the channels row (guild_id NULL,
+/// kind 'text') plus the dm_channels row in one transaction. A concurrent
+/// opener that wins on UNIQUE(a,b) makes our surplus channels row roll back
+/// and their channel id is used instead.
+async fn find_or_create_dm(pool: &sqlx::PgPool, a: i64, b: i64) -> ApiResult<(i64, bool)> {
     let mut tx = pool.begin().await?;
     let existing: Option<i64> =
         sqlx::query_scalar("SELECT channel_id FROM dm_channels WHERE a = $1 AND b = $2")
@@ -784,7 +837,7 @@ async fn find_or_create_dm(pool: &sqlx::PgPool, a: i64, b: i64) -> ApiResult<i64
             .fetch_optional(&mut *tx)
             .await?;
     if let Some(channel_id) = existing {
-        return Ok(channel_id); // tx drops with nothing written
+        return Ok((channel_id, false)); // tx drops with nothing written
     }
 
     let (channel_id,): (i64,) = sqlx::query_as(
@@ -811,10 +864,10 @@ async fn find_or_create_dm(pool: &sqlx::PgPool, a: i64, b: i64) -> ApiResult<i64
                 .bind(b)
                 .fetch_one(pool)
                 .await?;
-        return Ok(winner);
+        return Ok((winner, false));
     }
     tx.commit().await?;
-    Ok(channel_id)
+    Ok((channel_id, true))
 }
 
 /// (channel_id, peer_id, peer_username, peer_identity_key)

@@ -324,6 +324,59 @@ async fn send_message(
     Ok(Json(dto))
 }
 
+/// Messages with their attachment, as [`message_dto`] reads them.
+const SELECT_MESSAGE: &str = "SELECT m.id, m.channel_id, m.sender_id, m.kind, m.content, \
+            m.reply_to, (EXTRACT(EPOCH FROM m.created_at) * 1000)::bigint AS created_at_ms, \
+            a.id AS att_id, a.name AS att_name, a.size AS att_size, \
+            a.nonce AS att_nonce, a.encrypted AS att_encrypted \
+     FROM messages m \
+     LEFT JOIN attachments a ON a.id = m.attachment_id";
+
+fn message_dto(row: &sqlx::postgres::PgRow) -> ApiResult<MessageDto> {
+    let kind = parse_message_kind(&row.try_get::<String, _>("kind")?)
+        .ok_or_else(|| ApiError::internal("corrupt message kind in database"))?;
+    let attachment = match row.try_get::<Option<i64>, _>("att_id")? {
+        Some(id) => Some(AttachmentMeta {
+            id,
+            name: row.try_get("att_name")?,
+            size: row.try_get("att_size")?,
+            nonce: row.try_get("att_nonce")?,
+            encrypted: row.try_get("att_encrypted")?,
+        }),
+        None => None,
+    };
+    Ok(MessageDto {
+        id: row.try_get("id")?,
+        channel_id: row.try_get("channel_id")?,
+        sender_id: row.try_get("sender_id")?,
+        kind,
+        content: row.try_get("content")?,
+        reply_to: row.try_get("reply_to")?,
+        attachment,
+        created_at_ms: row.try_get("created_at_ms")?,
+    })
+}
+
+/// The first `limit` messages after id `since` in `channels`, oldest first.
+pub(crate) async fn posted_since(
+    pg: &PgPool,
+    channels: &[i64],
+    since: i64,
+    limit: usize,
+) -> ApiResult<Vec<MessageDto>> {
+    sqlx::query(AssertSqlSafe(format!(
+        "{SELECT_MESSAGE} WHERE m.channel_id = ANY($1) AND m.id > $2 ORDER BY m.id LIMIT $3"
+    )))
+    .bind(channels)
+    .bind(since)
+    .bind(limit as i64)
+    .fetch_all(pg)
+    .await?
+    .iter()
+    .map(message_dto)
+    .collect()
+}
+
 /// GET /channels/{id}/messages?before=<id>&limit=<1..100> — one page of
 /// channel history, oldest-first. Control messages are included; clients
 /// filter them.
@@ -354,17 +407,12 @@ async fn page_messages(
         return Err(ApiError::forbidden("not a member of this channel"));
     }
 
-    let rows = sqlx::query(
-        "SELECT m.id, m.sender_id, m.kind, m.content, m.reply_to, \
-                (EXTRACT(EPOCH FROM m.created_at) * 1000)::bigint AS created_at_ms, \
-                a.id AS att_id, a.name AS att_name, a.size AS att_size, \
-                a.nonce AS att_nonce, a.encrypted AS att_encrypted \
-         FROM messages m \
-         LEFT JOIN attachments a ON a.id = m.attachment_id \
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "{SELECT_MESSAGE} \
          WHERE m.channel_id = $1 AND ($2::bigint IS NULL OR m.id < $2) \
          ORDER BY m.id DESC \
-         LIMIT $3",
-    )
+         LIMIT $3"
+    )))
     .bind(channel_id)
     .bind(before)
     .bind(limit + 1) // fetch one extra row to detect the older page
@@ -372,31 +420,11 @@ async fn page_messages(
     .await?;
 
     let has_more = rows.len() as i64 > limit;
-    let mut messages = Vec::with_capacity(rows.len().min(limit as usize));
-    for row in rows.iter().take(limit as usize) {
-        let kind = parse_message_kind(&row.try_get::<String, _>("kind")?)
-            .ok_or_else(|| ApiError::internal("corrupt message kind in database"))?;
-        let attachment = match row.try_get::<Option<i64>, _>("att_id")? {
-            Some(_) => Some(AttachmentMeta {
-                id: row.try_get("att_id")?,
-                name: row.try_get("att_name")?,
-                size: row.try_get("att_size")?,
-                nonce: row.try_get("att_nonce")?,
-                encrypted: row.try_get("att_encrypted")?,
-            }),
-            None => None,
-        };
-        messages.push(MessageDto {
-            id: row.try_get("id")?,
-            channel_id,
-            sender_id: row.try_get("sender_id")?,
-            kind,
-            content: row.try_get("content")?,
-            reply_to: row.try_get("reply_to")?,
-            attachment,
-            created_at_ms: row.try_get("created_at_ms")?,
-        });
-    }
+    let mut messages = rows
+        .iter()
+        .take(limit as usize)
+        .map(message_dto)
+        .collect::<ApiResult<Vec<_>>>()?;
     // Fetched newest-first for the LIMIT cut; the contract is oldest-first.
     messages.reverse();
 
