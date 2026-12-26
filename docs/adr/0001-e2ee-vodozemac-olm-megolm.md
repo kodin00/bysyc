@@ -21,5 +21,6 @@ A sender replaces its session after 100 Messages or 7 days, and before the next 
 - No server-side thumbnails, previews, virus scanning, or content search — all such processing is client-side, post-decrypt.
 - Members joining a Channel can only decrypt from their join point onward; we do not hand out earlier Megolm session keys. The current session is shared as of its next Message.
 - The Instance decides when Messages are deleted: a deletion it announces removes the Message locally. A deletion sent as an encrypted control Message counts only from the author of the target.
+- Nothing encrypted leaves before the key state behind it is synced to disk, so a crash or power cut never makes a sender use one position of a session twice. If the local store cannot be written, sending fails. A session key from the mailbox is acknowledged only once it is synced too.
 - A Message whose key has not arrived is kept as ciphertext and opens when it does. A repeated Message (same position in the session, other id) is refused.
 - One device per Account in v1; key export is the reinstall/recovery story.
