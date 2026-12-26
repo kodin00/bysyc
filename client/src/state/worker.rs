@@ -160,6 +160,25 @@ pub(super) fn stage_crypto_job(
     }
 }
 
+/// Decrypt the rows of `channel_id` that have no plaintext yet, behind
+/// whatever is already queued (session shares from the mailbox included).
+pub fn stage_backfill(
+    state: &Arc<Mutex<ClientState>>,
+    store: &Arc<Mutex<Store>>,
+    ctx: &Context,
+    channel_id: i64,
+) {
+    let (q, generation) = {
+        let st = guard(state);
+        (Arc::clone(&st.jobs), st.ws_generation)
+    };
+    let job = CryptoJob::Backfill {
+        generation,
+        channel_id,
+    };
+    stage_crypto_job(&q, job, state, store, ctx);
+}
+
 /// Everything a worker thread needs: the queue (for the follow-up jobs it
 /// stages itself) plus the world handles it gathers from and publishes to.
 struct CryptoWorker {
@@ -338,13 +357,13 @@ impl CryptoWorker {
     /// in [`super::MainState::outbox_acks`] for the WS loop's follow-up drain
     /// (there is no handle at the first Ready yet).
     fn mailbox(&self, generation: u64, items: Vec<MailboxItem>) {
-        let (engine, handle) = {
+        let engine = {
             let st = guard(&self.state);
             if st.ws_generation != generation {
                 return;
             }
             let Some(m) = st.main() else { return };
-            (m.engine.clone(), m.net.clone())
+            m.engine.clone()
         };
         let mut acks: Vec<i64> = Vec::new();
         for item in items {
@@ -362,20 +381,20 @@ impl CryptoWorker {
             }
         }
         if !acks.is_empty() {
-            let sent = handle.is_some_and(|h| {
-                h.out
-                    .try_send(WsClientMsg {
-                        id: crate::net::next_msg_id(),
-                        body: WsClientBody::AckMailbox { ids: acks.clone() },
-                    })
-                    .is_ok()
-            });
-            if !sent {
-                let mut st = guard(&self.state);
-                if st.ws_generation != generation {
-                    return;
-                }
-                if let Some(m) = st.main_mut() {
+            let mut st = guard(&self.state);
+            if st.ws_generation != generation {
+                return;
+            }
+            if let Some(m) = st.main_mut() {
+                let sent = m.net.as_ref().is_some_and(|h| {
+                    h.out
+                        .try_send(WsClientMsg {
+                            id: crate::net::next_msg_id(),
+                            body: WsClientBody::AckMailbox { ids: acks.clone() },
+                        })
+                        .is_ok()
+                });
+                if !sent {
                     for id in acks {
                         push_capped(&mut m.outbox_acks, id, MAX_OUTBOX_ACKS);
                     }
@@ -601,15 +620,15 @@ impl CryptoWorker {
         if guard(&self.state).ws_generation != generation {
             return; // session superseded — no KDF for a dead world
         }
-        let boot = crate::store::bootstrap_engine(&self.store, &username);
+        let engine = crate::store::bootstrap_engine(&self.store, &username);
         let repaint = {
             let mut st = guard(&self.state);
             if st.ws_generation != generation {
                 return;
             }
             match st.main_mut() {
-                Some(m) if m.engine.is_none() => match boot {
-                    Ok((engine, _)) => {
+                Some(m) if m.engine.is_none() => match engine {
+                    Ok(engine) => {
                         m.engine = Some(engine);
                         true
                     }
@@ -686,7 +705,7 @@ impl CryptoWorker {
 mod tests {
     use super::*;
     use crate::crypto::MemKeyStore;
-    use crate::state::{EngineBoot, MainState, accept_identity, apply_server_msg, stage_backfill};
+    use crate::state::{MainState, accept_identity, apply_server_msg, stage_backfill};
     use bysyc_common::protocol::{
         AccountBrief, AccountInfo, CallSignalKind, ChannelInfo, ChannelKind, DmChannel, GuildInfo,
         MessageKind, WsServerBody, WsServerMsg,
@@ -762,10 +781,7 @@ mod tests {
             {
                 let mut st = guard(&self.state);
                 if st.main().is_none() {
-                    st.pending_engine = Some(EngineBoot {
-                        engine: Arc::new(engine(&self.keys)),
-                        outbound: HashSet::new(),
-                    });
+                    st.pending_engine = Some(Arc::new(engine(&self.keys)));
                 }
             }
             self.apply(WsServerBody::Ready {

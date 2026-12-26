@@ -128,7 +128,7 @@ async fn seal(
     if !known {
         learn_identity(state, &net.net, to)
             .await
-            .map_err(|e| Unsent::Retry(e.message))?;
+            .map_err(|e| Unsent::Retry(e.to_string()))?;
     }
     let (me, engine, identity) = {
         let st = guard(state);
@@ -148,7 +148,7 @@ async fn seal(
         Some(
             claim_for(state, &net.net, to, &identity)
                 .await
-                .map_err(|e| Unsent::Retry(e.message))?,
+                .map_err(|e| Unsent::Retry(e.to_string()))?,
         )
     };
     Envelope::CallSignal {

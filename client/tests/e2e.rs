@@ -1,6 +1,6 @@
 //! Headless two-account end-to-end test of the REAL client stack —
 //! `net.rs` (REST + the actual `run_ws` gateway loop), `state.rs`
-//! (`apply_server_msg`), `store.rs` (SQLite + keychain engine bootstrap)
+//! (`apply_server_msg`), `store.rs` (SQLite + engine bootstrap)
 //! and the crypto engine (Olm/Megolm) — against a live bysyc Instance.
 //!
 //! Everything below runs the production code paths: `spawn_ws` starts the
@@ -92,7 +92,7 @@ async fn two_accounts_full_flow() {
     let ctx = EguiContext::default();
 
     // 1. Fresh identities: random suffixes keep reruns clean (usernames are
-    //    unique, and the keychain passphrase is keyed per-username).
+    //    unique on the Instance).
     let suffix = rand::random::<u32>();
     let invite_a = std::env::var("INVITE_A").unwrap_or_else(|_| mint_invite());
     let invite_b = std::env::var("INVITE_B").unwrap_or_else(|_| mint_invite());
@@ -414,7 +414,7 @@ async fn two_accounts_full_flow() {
     .await;
     println!("e2e: a decrypted the guild-channel message ({})", dto4.id);
 
-    // 7. Cleanup: sessions invalidated, keychain entries and temp dirs gone.
+    // 7. Cleanup: sessions invalidated, temp dirs gone.
     a.shutdown().await;
     b.shutdown().await;
     println!(

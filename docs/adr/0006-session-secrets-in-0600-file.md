@@ -22,9 +22,9 @@ Accepted; supersedes the keychain clause of
 
 ## Consequences
 
-- The secrets file is per-data-dir, so each Instance the client
-  connects to gets its own `secrets.json`; switching Instances switches
-  secrets with it.
+- The secrets file is per-data-dir. Entries are keyed by Instance URL and
+  Account id, so Accounts never share a passphrase
+  ([ADR-0011](0011-local-data-per-account.md)).
 - Existing accounts that stored a passphrase in the keychain must
   re-register once: the keychain passphrase is intentionally not
   migrated (reading it would prompt again).

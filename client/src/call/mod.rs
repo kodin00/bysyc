@@ -564,10 +564,9 @@ mod tests {
         let state = Arc::new(Mutex::new(ClientState::new()));
         guard(&state).phase = Phase::Connecting(String::new());
         let keys = Arc::new(crate::crypto::MemKeyStore::default());
-        guard(&state).pending_engine = Some(crate::state::EngineBoot {
-            engine: Arc::new(crate::crypto::Engine::new(keys, "pass".into()).unwrap()),
-            outbound: Default::default(),
-        });
+        guard(&state).pending_engine = Some(Arc::new(
+            crate::crypto::Engine::new(keys, "pass".into()).unwrap(),
+        ));
         let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
         crate::state::apply_server_msg(
             &state,

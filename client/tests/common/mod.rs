@@ -1,8 +1,10 @@
 //! Shared test harness for the client integration tests.
 //!
-//! [`Side`] is one fully-connected account — fresh store in a temp dir, a
-//! bootstrapped crypto engine, a session token, and the production WS task
-//! pushing every server event into [`ClientState`]. Both `tests/e2e.rs` (the
+//! [`Side`] is one fully-connected account on its own temp data directory,
+//! signed in through [`Sessions`] exactly like the app, with the production
+//! WS task pushing every server event into [`ClientState`]. It reaches the
+//! Instance through a [`Link`] that can be cut, so "offline" is a real lost
+//! connection. Both `tests/e2e.rs` (the
 //! live dev-Instance flow) and `tests/hermetic.rs` (the in-process flow
 //! against `bysyc_server`) drive real client code paths through this helper,
 //! so their assertions line up.
@@ -11,22 +13,20 @@
 //! supplies its own codes (the e2e test mints them via the server binary; the
 //! hermetic test inserts them straight into the DB).
 
-// Each test binary uses its own part of this module.
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bysyc_client::crypto::{Engine, Envelope};
-use bysyc_client::net::{Net, publish_keys, spawn_ws};
-use bysyc_client::state::{ClientState, ConnStatus, EngineBoot, MainState, Phase, guard};
-use bysyc_client::store::{Store, bootstrap_engine};
+use bysyc_client::accounts::DataDir;
+use bysyc_client::crypto::Envelope;
+use bysyc_client::net::Net;
+use bysyc_client::session::{Credentials, Sessions, sign_out};
+use bysyc_client::state::{ClientState, ConnStatus, MainState, guard};
+use bysyc_client::store::Store;
 use bysyc_client::views;
-use bysyc_common::protocol::{
-    LoginRequest, MessageDto, RegisterRequest, WsServerBody, WsServerMsg,
-};
+use bysyc_common::protocol::MessageDto;
 use eframe::egui::Context as EguiContext;
+use tokio::sync::watch;
 
 /// How long to wait for a WS-driven condition before failing.
 pub const WAIT_SECS: u64 = 20;
@@ -62,42 +62,75 @@ impl Drop for TempDir {
 }
 
 // ---------------------------------------------------------------------------
+// Link
+// ---------------------------------------------------------------------------
+
+/// A TCP forwarder in front of the Instance, one per [`Side`], that can be
+/// cut and restored.
+struct Link {
+    base: String,
+    up: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Link {
+    async fn to(base: &str) -> Link {
+        let target = base
+            .strip_prefix("http://")
+            .expect("tests talk to a plain http:// Instance")
+            .trim_end_matches('/')
+            .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind link");
+        let base = format!("http://{}", listener.local_addr().expect("link addr"));
+        let (up, cut) = watch::channel(true);
+        let task = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let (target, mut cut) = (target.clone(), cut.clone());
+                tokio::spawn(async move {
+                    if !*cut.borrow() {
+                        return;
+                    }
+                    let Ok(mut server) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                        _ = cut.wait_for(|up| !up) => {}
+                    }
+                });
+            }
+        });
+        Link { base, up, task }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Side
 // ---------------------------------------------------------------------------
 
-/// A world as the login flow leaves it: engine staged, waiting for `Ready`.
-fn signed_in_state(
-    engine: Arc<Engine>,
-    outbound: std::collections::HashSet<i64>,
-) -> Arc<Mutex<ClientState>> {
-    let mut st = ClientState::new();
-    st.pending_engine = Some(EngineBoot { engine, outbound });
-    // run_ws exits immediately while Disconnected — the login flow flips the
-    // phase to Connecting before spawning it.
-    st.phase = Phase::Connecting("test".into());
-    Arc::new(Mutex::new(st))
-}
-
-/// One fully-connected account: fresh store in a temp dir, bootstrapped
-/// engine (real OS-keychain passphrase), session token, and the production
-/// WS task pushing every server event into `state`.
+/// One fully-connected account: own data directory, session token, and the
+/// production WS task pushing every server event into `state`.
 pub struct Side {
     pub username: String,
     pub account_id: i64,
-    pub base: String,
-    pub token: String,
     pub state: Arc<Mutex<ClientState>>,
     pub store: Arc<Mutex<Store>>,
     pub net: Net,
-    pub ws_task: tokio::task::JoinHandle<()>,
-    dir: TempDir,
+    sessions: Sessions,
+    link: Link,
+    _dir: TempDir,
 }
 
 impl Side {
-    /// Register a fresh account and connect its WS gateway. Mirrors the
-    /// login flow in `app.rs`/`views/login.rs`: engine bootstrapped and
-    /// staged in `pending_engine` BEFORE the first `Ready` (so the mailbox
-    /// batch can decrypt immediately), keys published right after register.
+    /// Register a fresh account and wait until it is online.
     pub async fn register(
         rt: &tokio::runtime::Handle,
         ctx: &EguiContext,
@@ -106,104 +139,88 @@ impl Side {
         password: &str,
         invite_code: &str,
     ) -> Side {
-        let dir = TempDir::new(username);
-        let store = Arc::new(Mutex::new(
-            Store::open(&dir.path().join("bysyc.db")).expect("open temp store"),
-        ));
-        // Real keychain-backed passphrase, keyed by the random username.
-        let (engine, outbound) = bootstrap_engine(&store, username).expect("bootstrap engine");
+        Side::connect(rt, ctx, base, username, password, Some(invite_code)).await
+    }
 
-        let resp = Net::new(base)
-            .register(&RegisterRequest {
+    /// Sign in to an existing account on a new device.
+    #[allow(dead_code)] // only the hermetic test uses a second device
+    pub async fn new_device(
+        rt: &tokio::runtime::Handle,
+        ctx: &EguiContext,
+        base: &str,
+        username: &str,
+        password: &str,
+    ) -> Side {
+        Side::connect(rt, ctx, base, username, password, None).await
+    }
+
+    async fn connect(
+        rt: &tokio::runtime::Handle,
+        ctx: &EguiContext,
+        base: &str,
+        username: &str,
+        password: &str,
+        invite_code: Option<&str>,
+    ) -> Side {
+        let dir = TempDir::new(username);
+        let link = Link::to(base).await;
+        let sessions = Sessions {
+            data: DataDir::open(dir.path()).expect("open temp data dir"),
+            state: Arc::new(Mutex::new(ClientState::new())),
+            rt: rt.clone(),
+            ctx: ctx.clone(),
+        };
+        sessions
+            .sign_in(Credentials {
+                instance: link.base.clone(),
                 username: username.to_string(),
                 password: password.to_string(),
-                invite_code: invite_code.to_string(),
-                identity_key: engine.identity_key(),
+                invite_code: invite_code.map(str::to_string),
             })
-            .await
-            .unwrap_or_else(|e| panic!("register {username}: {e}"));
-        let net = Net::authenticated(base, &resp.token);
-        publish_keys(&net, &engine).await;
+            .await;
+        Side::attach(username, sessions, link, dir).await
+    }
 
-        let state = signed_in_state(engine, outbound);
-        let ws_task = spawn_ws(
-            rt,
-            Arc::clone(&state),
-            Arc::clone(&store),
-            ctx.clone(),
-            base.to_string(),
-            resp.token.clone(),
-        );
+    /// Quit the app and start it again on the same data directory. With the
+    /// link cut this is an offline start.
+    #[allow(dead_code)] // only the hermetic test restarts
+    pub async fn restart(self) -> Side {
+        // A quit revokes nothing; the bump only retires the old tasks.
+        guard(&self.state).sign_out_local("");
+        let sessions = Sessions {
+            state: Arc::new(Mutex::new(ClientState::new())),
+            ..self.sessions
+        };
+        sessions.restore().await;
+        Side::attach(&self.username, sessions, self.link, self._dir).await
+    }
+
+    async fn attach(username: &str, sessions: Sessions, link: Link, dir: TempDir) -> Side {
+        let (store, error) = {
+            let st = guard(&sessions.state);
+            (st.store.clone(), st.login_error.clone())
+        };
+        let store = store.unwrap_or_else(|| panic!("sign in {username}: {error:?}"));
+        let home = guard(&store).home().cloned().expect("an Account's store");
+        let token = home.token().expect("a saved session");
         let side = Side {
             username: username.to_string(),
-            account_id: resp.account.id,
-            base: base.to_string(),
-            token: resp.token,
-            state,
+            account_id: home.account.id,
+            state: Arc::clone(&sessions.state),
             store,
-            net,
-            ws_task,
-            dir,
+            net: Net::authenticated(&link.base, &token),
+            sessions,
+            link,
+            _dir: dir,
         };
         side.wait_until(
-            "first WS Ready",
+            "a world to show",
             || side.is_logged_in(),
             || format!("{} never reached LoggedIn", side.username),
         )
         .await;
-        assert!(
-            side.engine().is_some(),
-            "engine must be attached after Ready"
-        );
+        assert!(side.engine().is_some(), "engine must be attached");
         side
-    }
-
-    /// Close the app and open it again: only the database (and the secrets
-    /// file) survive.
-    pub async fn restart(&mut self, rt: &tokio::runtime::Handle, ctx: &EguiContext) {
-        self.drop_ws();
-        let (engine, outbound) =
-            bootstrap_engine(&self.store, &self.username).expect("bootstrap engine");
-        publish_keys(&self.net, &engine).await;
-        self.state = signed_in_state(engine, outbound);
-        self.respawn_ws(rt, ctx);
-        self.wait_until(
-            "Ready after a restart",
-            || self.is_logged_in(),
-            || format!("{} never reached LoggedIn", self.username),
-        )
-        .await;
-    }
-
-    /// Install the app anew and sign in to the same account: a new identity,
-    /// and nothing of the old state.
-    pub async fn reinstall(
-        &mut self,
-        rt: &tokio::runtime::Handle,
-        ctx: &EguiContext,
-        password: &str,
-    ) {
-        self.drop_ws();
-        self.dir = TempDir::new(&self.username);
-        self.store = Arc::new(Mutex::new(
-            Store::open(&self.dir.path().join("bysyc.db")).expect("open temp store"),
-        ));
-        self.token = Net::new(&self.base)
-            .login(&LoginRequest {
-                username: self.username.clone(),
-                password: password.to_string(),
-            })
-            .await
-            .expect("login")
-            .token;
-        self.net = Net::authenticated(&self.base, &self.token);
-        self.restart(rt, ctx).await;
-    }
-
-    /// Feed one server event into this side's world, for what the server in
-    /// this tree does not send yet.
-    pub fn inject(&self, ctx: &EguiContext, body: WsServerBody) {
-        bysyc_client::state::apply_server_msg(&self.state, &self.store, ctx, WsServerMsg { body });
     }
 
     pub fn is_logged_in(&self) -> bool {
@@ -255,15 +272,13 @@ impl Side {
         .await
     }
 
-    /// Drop the socket (the server fans out `Presence{false}` to friends)
-    /// and retire the WS task. Pair with [`Side::respawn_ws`]. Mirrors what
-    /// the WS loop does on connection loss: status flips to Reconnecting.
+    /// Lose the network: the socket drops (the server fans out
+    /// `Presence{false}` to friends) and nothing gets through until
+    /// [`Side::respawn_ws`].
     pub fn drop_ws(&mut self) {
-        self.ws_task.abort();
-        let mut st = guard(&self.state);
-        st.ws_generation += 1;
-        if let Some(m) = st.main_mut() {
-            m.connection = ConnStatus::Reconnecting("test: socket dropped".into());
+        self.link.up.send_replace(false);
+        if let Some(m) = guard(&self.state).main_mut() {
+            m.connection = ConnStatus::Reconnecting("test: network lost".into());
         }
     }
 
@@ -273,26 +288,15 @@ impl Side {
             .unwrap_or(false)
     }
 
-    /// Open a fresh socket exactly like a reconnect: the bumped generation
-    /// owns a new `run_ws` loop (phase stays LoggedIn, so `Ready` takes the
-    /// reconnect path — server world replaced, local caches kept).
-    pub fn respawn_ws(&mut self, rt: &tokio::runtime::Handle, ctx: &EguiContext) {
-        self.ws_task = spawn_ws(
-            rt,
-            Arc::clone(&self.state),
-            Arc::clone(&self.store),
-            ctx.clone(),
-            self.base.clone(),
-            self.token.clone(),
-        );
+    /// The network is back; the client's own reconnect loop does the rest.
+    pub fn respawn_ws(&mut self, _rt: &tokio::runtime::Handle, _ctx: &EguiContext) {
+        self.link.up.send_replace(true);
     }
 
-    /// Best-effort teardown: stop the gateway, invalidate the session,
-    /// remove the account's secrets-file entries. Temp dir goes away via Drop.
+    /// Sign out, invalidating the session. The data goes away via Drop.
     pub async fn shutdown(self) {
-        self.ws_task.abort();
         let _ = self.net.logout().await;
-        bysyc_client::store::secret_delete_profile(&self.username);
+        sign_out(&self.state, &self.store, &self.sessions.rt);
     }
 
     /// Poll `cond` every 100 ms up to [`WAIT_SECS`]; on timeout fail with
@@ -385,6 +389,7 @@ impl Side {
 /// Minimal `.env` parser: `KEY=VALUE` lines, comments/blank lines skipped.
 /// Used by the live e2e test's `make-invite` spawn (the hermetic test mints
 /// codes straight into the DB and never reads `.env`).
+#[allow(dead_code)] // only the live e2e test reads .env
 pub fn dotenv_vars(path: &Path) -> Vec<(String, String)> {
     let text =
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));

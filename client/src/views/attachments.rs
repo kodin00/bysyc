@@ -54,9 +54,9 @@
 //!   written when the user explicitly Saves or Opens.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -65,8 +65,9 @@ use bysyc_common::protocol::{
     AttachmentMeta, CreateAttachmentRequest, MessageDto, MessageKind, SendMessageRequest,
 };
 
+use crate::accounts::{create_private_dir, create_private_file, random_hex32};
 use crate::crypto::{Engine, Envelope};
-use crate::net::{self, Net};
+use crate::net::{self, Net, NetHandle, read_capped};
 use crate::state::{
     ClientState, MainState, Phase, UploadPhase, UploadStatus, file_row_text, guard, human_size,
     is_image_name, now_ms,
@@ -81,6 +82,12 @@ pub const MAX_RAW_FILE_BYTES: usize = 48 * 1024 * 1024;
 /// The name the server gets for every attachment: it needs one, but not the
 /// real one.
 const SERVER_SIDE_NAME: &str = "attachment";
+/// Largest stored attachment we download: the Instance's own upload cap.
+const MAX_STORED_BYTES: usize = 50 * 1024 * 1024;
+/// Largest image side and decoded size accepted. A small file can claim
+/// dimensions that would take gigabytes to decode.
+const MAX_IMAGE_SIDE: u32 = 16_384;
+const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 /// Lossy WebP quality for sent images (libwebp's 0–100
 /// scale; 78 sits just under libwebp's default of 75–80 territory).
 pub const WEBP_QUALITY: f32 = 78.0;
@@ -589,13 +596,32 @@ fn is_animated_gif(bytes: &[u8]) -> bool {
         .unwrap_or(true)
 }
 
+/// Decode an image, refusing oversized ones before their pixels are
+/// allocated.
+fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    use image::ImageDecoder as _;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("decode: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_IMAGE_BYTES);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|e| format!("decode: {e}"))?;
+    if decoder.total_bytes() > MAX_IMAGE_BYTES {
+        return Err("decode: image too large".into());
+    }
+    image::DynamicImage::from_decoder(decoder).map_err(|e| format!("decode: {e}"))
+}
+
 /// Decode to raw pixels, downscale to ≤ [`MAX_SEND_PX`], and re-encode as
 /// lossy WebP at [`WEBP_QUALITY`] — the upload is bounded no matter what
 /// the phone camera produced. Going through pixels is also the metadata
 /// story: EXIF/ICC/text chunks have no path into this encoder, so none can
 /// survive. Alpha is preserved when present.
 fn reencode_webp(bytes: &[u8]) -> Option<Vec<u8>> {
-    let img = match image::load_from_memory(bytes) {
+    let img = match decode_image(bytes) {
         Ok(img) => img,
         Err(e) => {
             eprintln!("bysyc: image decode for WebP re-encode failed: {e}");
@@ -650,7 +676,8 @@ async fn put_presigned(url: &str, body: &[u8]) -> Result<(), String> {
         .body(body.to_vec())
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        // The URL is the credential; keep it out of the message.
+        .map_err(|e| e.without_url().to_string())?;
     if rsp.status().is_success() {
         Ok(())
     } else {
@@ -659,13 +686,16 @@ async fn put_presigned(url: &str, body: &[u8]) -> Result<(), String> {
 }
 
 async fn get_presigned(url: &str) -> Result<Vec<u8>, String> {
-    let rsp = PRESIGNED.get(url).send().await.map_err(|e| e.to_string())?;
+    let rsp = PRESIGNED
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
     if !rsp.status().is_success() {
         return Err(format!("HTTP {}", rsp.status()));
     }
-    rsp.bytes()
+    read_capped(rsp, MAX_STORED_BYTES)
         .await
-        .map(|b| b.to_vec())
         .map_err(|e| e.to_string())
 }
 
@@ -673,25 +703,19 @@ async fn get_presigned(url: &str) -> Result<Vec<u8>, String> {
 // Attachment-bytes disk cache (filename = attachment id; bytes as stored)
 // ---------------------------------------------------------------------------
 
-/// The cache dir, resolved and created once per process (it used to be
-/// `create_dir_all`ed on every `cache_path` call — twice per
-/// [`ensure_bytes`]).
-static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-fn cache_dir() -> Option<PathBuf> {
-    CACHE_DIR
-        .get_or_init(|| {
-            directories::ProjectDirs::from("", "", "bysyc").map(|d| {
-                let dir = d.data_dir().join("attachment-cache");
-                let _ = std::fs::create_dir_all(&dir);
-                dir
-            })
-        })
-        .clone()
+/// Attachment ids are only unique within an Instance, so each Account has
+/// its own `cache` dir ([`Store::attachment_cache`]).
+fn cache_path(cache: &Path, attachment_id: i64) -> PathBuf {
+    cache.join(attachment_id.to_string())
 }
 
-fn cache_path(attachment_id: i64) -> Option<PathBuf> {
-    cache_dir().map(|d| d.join(attachment_id.to_string()))
+/// Best effort: a failed write costs the next load a download.
+fn write_cache(path: &Path, bytes: &[u8]) {
+    if let Some(dir) = path.parent()
+        && create_private_dir(dir).is_ok()
+    {
+        let _ = std::fs::write(path, bytes);
+    }
 }
 
 /// The bytes of an attachment exactly as they sit in object storage —
@@ -700,20 +724,21 @@ fn cache_path(attachment_id: i64) -> Option<PathBuf> {
 /// expire, so never cache the URL) which then populates the cache. The
 /// cache read/write ride a blocking thread — up to 48 MiB of sync fs has
 /// no business parking an async worker.
-async fn ensure_bytes(net: &Net, attachment_id: i64) -> Result<Vec<u8>, String> {
-    if let Some(p) = cache_path(attachment_id)
+async fn ensure_bytes(h: &NetHandle, attachment_id: i64) -> Result<Vec<u8>, String> {
+    let cached = h.cache.as_deref().map(|c| cache_path(c, attachment_id));
+    if let Some(p) = cached.clone()
         && let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(p)).await
     {
         return Ok(bytes);
     }
-    let dl = net.attachment_download_url(attachment_id).await?;
-    let url = absolute(net.base(), &dl.url);
+    let dl = h.net.attachment_download_url(attachment_id).await?;
+    let url = absolute(h.net.base(), &dl.url);
     let mut bytes = get_presigned(&url).await?;
-    if let Some(p) = cache_path(attachment_id) {
+    if let Some(p) = cached {
         // The closure hands the bytes back so there is no 48 MiB clone
         // just to persist them.
         bytes = tokio::task::spawn_blocking(move || {
-            let _ = std::fs::write(&p, &bytes);
+            write_cache(&p, &bytes);
             bytes
         })
         .await
@@ -740,7 +765,7 @@ async fn materialize(
     let h = net_handle(state).ok_or("not connected")?;
     set_file_op_phase(op_id, FileOpPhase::Downloading);
     ctx.request_repaint();
-    let stored = ensure_bytes(&h.net, attachment_id).await?;
+    let stored = ensure_bytes(&h, attachment_id).await?;
     if !encrypted {
         return Ok(stored);
     }
@@ -775,16 +800,16 @@ pub struct DecodedImage {
 /// Where the persisted `<id>.thumb` of an attachment lives (alongside the
 /// stored bytes, same dir, so the cache stays one file per attachment plus
 /// its thumb).
-fn thumb_path(attachment_id: i64) -> Option<PathBuf> {
-    cache_dir().map(|d| d.join(format!("{attachment_id}.thumb")))
+fn thumb_path(cache: &Path, attachment_id: i64) -> PathBuf {
+    cache.join(format!("{attachment_id}.thumb"))
 }
 
 /// The persisted `<id>.thumb` bytes, if the file exists AND its magic
 /// bytes name a decodable image — a write torn by a crash or quit fails
 /// the sniff, and the load falls back to the full pipeline instead of
 /// dying on a decode error.
-fn read_cached_thumb(attachment_id: i64) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(thumb_path(attachment_id)?).ok()?;
+fn read_cached_thumb(cache: &Path, attachment_id: i64) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(thumb_path(cache, attachment_id)).ok()?;
     image::guess_format(&bytes).ok()?;
     Some(bytes)
 }
@@ -796,11 +821,8 @@ fn read_cached_thumb(attachment_id: i64) -> Option<Vec<u8>> {
 /// reloaded premultiplied ([`decode_cached_thumb`]), so the round trip
 /// never double-premultiplies translucent edges. Best-effort: a failed
 /// write only costs the next load the full pipeline.
-fn write_cached_thumb(attachment_id: i64, img: &DecodedImage) {
+fn write_cached_thumb(cache: &Path, attachment_id: i64, img: &DecodedImage) {
     use image::ImageEncoder as _;
-    let Some(p) = thumb_path(attachment_id) else {
-        return;
-    };
     let (width, height) = (img.color.size[0] as u32, img.color.size[1] as u32);
     let mut raw = Vec::with_capacity(img.color.pixels.len() * 4);
     for c in &img.color.pixels {
@@ -819,7 +841,7 @@ fn write_cached_thumb(attachment_id: i64, img: &DecodedImage) {
         )
         .is_ok()
     {
-        let _ = std::fs::write(p, png);
+        write_cache(&thumb_path(cache, attachment_id), &png);
     }
 }
 
@@ -842,7 +864,7 @@ fn decode_thumbnail(
 /// image from an older client skips the decrypt step entirely), converting to [`egui::ColorImage`]
 /// here on the worker instead of on the UI thread.
 fn decode_thumbnail_bytes(plain: &[u8], attachment_id: i64) -> Result<DecodedImage, String> {
-    let img = image::load_from_memory(plain).map_err(|e| format!("decode: {e}"))?;
+    let img = decode_image(plain)?;
     let thumb = img.thumbnail(MAX_DECODE_PX, MAX_DECODE_PX);
     let rgba = thumb.to_rgba8();
     let (width, height) = rgba.dimensions();
@@ -859,9 +881,10 @@ fn decode_thumbnail_bytes(plain: &[u8], attachment_id: i64) -> Result<DecodedIma
 /// one (absent, torn, or undecodable) — the caller then runs the full
 /// fetch+decrypt+decode pipeline, which rewrites it. Cheap by design (a
 /// ≤ [`MAX_DECODE_PX`] PNG), so it needs no [`DECODE_PERMITS`] gate.
-async fn decode_cached_thumb(attachment_id: i64) -> Option<DecodedImage> {
+async fn decode_cached_thumb(cache: Option<PathBuf>, attachment_id: i64) -> Option<DecodedImage> {
+    let cache = cache?;
     tokio::task::spawn_blocking(move || {
-        let plain = read_cached_thumb(attachment_id)?;
+        let plain = read_cached_thumb(&cache, attachment_id)?;
         let img = image::load_from_memory(&plain).ok()?;
         let rgba = img.to_rgba8();
         let (width, height) = rgba.dimensions();
@@ -923,9 +946,9 @@ pub fn fetch_image(
         // A previously persisted <id>.thumb short-circuits the pipeline: no
         // presigned GET, no decrypt, no full-resolution decode. A missing
         // or unusable thumb falls through to the pipeline that rewrites it.
-        let result = match decode_cached_thumb(att_id).await {
+        let result = match decode_cached_thumb(h.cache.clone(), att_id).await {
             Some(img) => Ok(img),
-            None => match ensure_bytes(&h.net, att_id).await {
+            None => match ensure_bytes(&h, att_id).await {
                 Ok(stored) => match DECODE_PERMITS.acquire().await {
                     // The permit lives until the join resolves, so at most
                     // MAX_PARALLEL_DECODES full-resolution frames exist at
@@ -935,6 +958,7 @@ pub fn fetch_image(
                         let engine = engine.clone();
                         let key = key.clone();
                         let nonce = nonce.clone();
+                        let cache = h.cache.clone();
                         tokio::task::spawn_blocking(move || {
                             let decoded = if encrypted {
                                 let engine =
@@ -946,8 +970,8 @@ pub fn fetch_image(
                                 decode_thumbnail_bytes(&stored, att_id)
                             };
                             // Keep the downscaled result for the next load.
-                            if let Ok(img) = &decoded {
-                                write_cached_thumb(att_id, img);
+                            if let (Ok(img), Some(cache)) = (&decoded, &cache) {
+                                write_cached_thumb(cache, att_id, img);
                             }
                             decoded
                         })
@@ -1557,6 +1581,8 @@ fn save_attachment(
     let rt = rt.clone();
     let ctx = ctx.clone();
     let (key, nonce) = (key_b64.to_string(), nonce_b64.to_string());
+    // The name comes from the sender.
+    let name = sanitize_filename(&name);
     let op_id = push_file_op(&name, FileOpPhase::Choosing);
     std::thread::spawn(move || {
         let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else {
@@ -1618,7 +1644,7 @@ fn open_attachment(
 ) {
     let state = Arc::clone(state);
     let ctx = ctx.clone();
-    let path = temp_open_path(&name);
+    let name = sanitize_filename(&name);
     let (key, nonce) = (key_b64.to_string(), nonce_b64.to_string());
     let op_id = push_file_op(&name, FileOpPhase::Downloading);
     rt.spawn(async move {
@@ -1628,9 +1654,7 @@ fn open_attachment(
                     set_file_op_phase(op_id, FileOpPhase::Opening);
                     ctx.request_repaint();
                     match tokio::task::spawn_blocking(move || {
-                        std::fs::write(&path, &bytes)
-                            .map_err(|e| format!("write: {e}"))
-                            .and_then(|()| open_with_os(&path))
+                        write_temp_open(&name, &bytes).and_then(|path| open_with_os(&path))
                     })
                     .await
                     {
@@ -1648,16 +1672,17 @@ fn open_attachment(
     });
 }
 
-/// Temp file for Open: unique per call so two opens of the same name never
-/// clobber each other.
-fn temp_open_path(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("bysyc-open");
-    let _ = std::fs::create_dir_all(&dir);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    dir.join(format!("{stamp}-{}", sanitize_filename(name)))
+/// Write the plaintext for Open where only this OS account can read it: a
+/// fresh private directory per call, under a name nobody can predict.
+fn write_temp_open(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join(format!("bysyc-open-{}", random_hex32()));
+    create_private_dir(&dir)?;
+    let path = dir.join(sanitize_filename(name));
+    create_private_file(&path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| format!("write: {e}"))?;
+    Ok(path)
 }
 
 /// Hand a path to the OS opener and wait just long enough to learn whether
@@ -1696,18 +1721,34 @@ fn open_with_os(path: &std::path::Path) -> Result<(), String> {
 // Small helpers
 // ---------------------------------------------------------------------------
 
-/// Make a user-supplied filename safe as a single path component.
+/// Longest filename in bytes; common filesystems stop at 255.
+const MAX_NAME_BYTES: usize = 200;
+
+/// Make a sender-supplied filename safe as a single path component, for the
+/// screen, and for the Windows opener's command line.
 fn sanitize_filename(name: &str) -> String {
-    let mapped: String = name
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '\0' => '_',
-            _ => c,
-        })
-        .collect();
-    let mut s: String = mapped.chars().take(120).collect();
-    s.truncate(120);
-    s.trim_matches('.').to_string()
+    let mut out = String::new();
+    for c in name.chars() {
+        let c = match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '&' | '^' | '%' | '!' => '_',
+            c if c.is_control() => '_',
+            // Text direction marks can disguise the extension.
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                continue;
+            }
+            c => c,
+        };
+        if out.len() + c.len_utf8() > MAX_NAME_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    let out = out.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if out.is_empty() {
+        "attachment".into()
+    } else {
+        out.to_string()
+    }
 }
 
 /// Did the session that spawned this task survive (no logout/re-login)?
@@ -1816,23 +1857,63 @@ mod tests {
         assert_eq!(sanitize_filename("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(sanitize_filename("a/b\\c:d"), "a_b_c_d");
         assert_eq!(sanitize_filename("..hidden.."), "hidden");
-        // No panics on weird input; length capped.
-        let long = "x".repeat(500);
-        assert_eq!(sanitize_filename(&long).len(), 120);
-        assert_eq!(sanitize_filename(""), "");
+        // Nothing the Windows command line would act on.
+        assert_eq!(sanitize_filename("a&calc.txt"), "a_calc.txt");
+        // No disguised extension, no control characters.
+        assert_eq!(sanitize_filename("photo\u{202e}gnp.exe"), "photognp.exe");
+        assert_eq!(sanitize_filename("a\nb"), "a_b");
+        // No panics on weird input; length capped in bytes.
+        assert_eq!(sanitize_filename(&"x".repeat(500)).len(), 200);
+        assert_eq!(sanitize_filename(&"é".repeat(500)).len(), 200);
+        for empty in ["", "..", " . "] {
+            assert_eq!(sanitize_filename(empty), "attachment");
+        }
     }
 
     #[test]
     fn cache_paths_are_stable_per_attachment() {
-        // ProjectDirs exists on all our targets; on the odd platform
-        // without one the cache simply disables.
-        let Some(a) = cache_path(7) else { return };
-        let Some(b) = cache_path(8) else { return };
-        assert_eq!(a, cache_path(7).unwrap());
+        let cache = Path::new("cache");
+        assert_eq!(cache_path(cache, 7), Path::new("cache/7"));
+        assert_ne!(cache_path(cache, 7), cache_path(cache, 8));
+    }
+
+    /// Opening a file never reuses a path, and only we can read it.
+    #[test]
+    fn opened_files_are_private_and_unique() {
+        let a = write_temp_open("../a.txt", b"one").unwrap();
+        let b = write_temp_open("../a.txt", b"two").unwrap();
         assert_ne!(a, b);
-        assert!(a.ends_with("7"), "one file per attachment id");
-        // All cache entries live directly under the cache dir.
-        assert_eq!(a.parent(), b.parent());
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&a), 0o600);
+            assert_eq!(mode(a.parent().unwrap()), 0o700);
+        }
+        for path in [a, b] {
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    /// A few bytes claiming a huge canvas are refused, not allocated.
+    #[test]
+    fn oversized_images_are_refused_before_decoding() {
+        let header = |width: u32, height: u32| {
+            let mut bmp = b"BM".to_vec();
+            bmp.extend([0; 8]);
+            bmp.extend(54u32.to_le_bytes()); // pixel data offset
+            bmp.extend(40u32.to_le_bytes()); // header size
+            bmp.extend(width.to_le_bytes());
+            bmp.extend(height.to_le_bytes());
+            bmp.extend([1, 0, 24, 0]); // planes, bits per pixel
+            bmp.extend([0; 24]);
+            bmp
+        };
+        for (w, h) in [(30_000, 1), (16_000, 16_000)] {
+            let err = decode_image(&header(w, h)).unwrap_err();
+            assert!(err.contains("limit") || err.contains("too large"), "{err}");
+        }
     }
 
     #[test]

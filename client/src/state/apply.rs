@@ -259,7 +259,7 @@ pub fn apply_server_msg(
                 m.connection = ConnStatus::Online;
                 m.validate_selection();
             } else {
-                let boot = st.pending_engine.take();
+                let engine = st.pending_engine.take();
                 let mut main = MainState::from_ready(
                     account,
                     friends,
@@ -267,7 +267,7 @@ pub fn apply_server_msg(
                     outgoing_requests,
                     guilds,
                     dm_channels,
-                    boot,
+                    engine,
                 );
                 main.trust = Trust::load(store);
                 st.phase = Phase::LoggedIn(main);
@@ -542,7 +542,6 @@ pub fn apply_server_msg(
 #[cfg(test)]
 mod apply_tests {
     use super::*;
-    use crate::state::EngineBoot;
     use crate::state::worker::{NO_WORKER, drain_staged};
     use bysyc_common::protocol::{
         AccountBrief, AccountInfo, CallSignalKind, ChannelInfo, ChannelKind, DmChannel, GuildInfo,
@@ -714,10 +713,7 @@ mod apply_tests {
         .unwrap();
         {
             let mut st = guard(&f.state);
-            st.pending_engine = Some(EngineBoot {
-                engine: Arc::new(engine),
-                outbound: HashSet::new(),
-            });
+            st.pending_engine = Some(Arc::new(engine));
         }
         f.apply(ready_world());
         assert!(

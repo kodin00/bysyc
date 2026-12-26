@@ -445,6 +445,81 @@ async fn two_accounts_full_flow(instance: &Instance) {
     )
     .await;
 
+    // Absence, restart, another device.
+    // a loses the network. Meanwhile b deletes a message a holds and sends
+    // new ones, the last of them in the guild.
+    a.drop_ws();
+    b.net
+        .delete_message(dm_ch, dto2.id)
+        .await
+        .expect("b deletes its reply");
+    let missed_dm = b.send_chat(dm_ch, "while you were out").await;
+    let missed_guild = b.send_chat(text_channel.id, "guild, too").await;
+
+    // a restarts the app offline: the world and old messages are there.
+    let mut a = a.restart().await;
+    assert!(!a.connection_online());
+    assert!(
+        a.with_main(|m| {
+            m.friends.iter().any(|f| f.id == b_id)
+                && m.dms.iter().any(|d| d.channel.id == dm_ch)
+                && m.guilds.iter().any(|g| g.id == guild_id)
+        })
+        .unwrap(),
+        "the cached world must open offline"
+    );
+    let held = |side: &Side, channel| -> Vec<i64> {
+        let store = bysyc_client::state::guard(&side.store);
+        let rows = store.messages_for(channel, None, 100);
+        rows.iter().map(|m| m.id).collect()
+    };
+    assert_eq!(held(&a, dm_ch), [dto1.id, dto2.id, dto3.id]);
+
+    // Back online, everything missed arrives, decrypted, exactly once.
+    a.respawn_ws(&rt, &ctx);
+    a.wait_for_plaintext(
+        missed_dm.id,
+        dm_ch,
+        "while you were out",
+        "a decrypts the DM sent during the absence",
+    )
+    .await;
+    a.wait_for_plaintext(
+        missed_guild.id,
+        text_channel.id,
+        "guild, too",
+        "a decrypts the guild message sent during the absence",
+    )
+    .await;
+    assert_eq!(held(&a, dm_ch), [dto1.id, dto3.id, missed_dm.id]);
+    assert_eq!(held(&a, text_channel.id), [dto4.id, missed_guild.id]);
+    assert!(
+        a.with_main(|m| m.unread.contains(&dm_ch) && m.unread.contains(&text_channel.id))
+            .unwrap(),
+        "missed messages are unread"
+    );
+
+    // a signs in on another device: the first one is signed out for good, at
+    // the latest when it reconnects.
+    let a2 = Side::new_device(&rt, &ctx, &base, &name_a, PASSWORD).await;
+    a.drop_ws();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.respawn_ws(&rt, &ctx);
+    a.wait_until(
+        "the first device signs out",
+        || !a.is_logged_in(),
+        || "a is still logged in".into(),
+    )
+    .await;
+    assert_eq!(a2.account_id, a_id);
+    a2.wait_until(
+        "the new device is online",
+        || a2.connection_online(),
+        || "a2 never got Ready".into(),
+    )
+    .await;
+    let a = a2;
+
     a.shutdown().await;
     b.shutdown().await;
     println!(
@@ -457,6 +532,12 @@ async fn two_accounts_full_flow(instance: &Instance) {
 /// guild or opening a DM, and give it a moment to take effect.
 async fn resubscribe(sides: &[&Side]) {
     for side in sides {
+        side.wait_until(
+            "an open connection",
+            || side.connection_online(),
+            || format!("{} is offline", side.username),
+        )
+        .await;
         side.with_main(|m| m.net.as_ref().expect("net handle").heartbeat());
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -515,11 +596,10 @@ fn brief(side: &Side) -> AccountBrief {
 /// guild. One member's key cannot be delivered at first: their message waits,
 /// also across a restart of theirs, and opens once the share gets through.
 async fn every_member_gets_the_key_even_late(instance: &Instance) {
-    let rt = tokio::runtime::Handle::current();
     let ctx = EguiContext::default();
-    let mut owner = instance.register(&ctx, "owner").await;
+    let owner = instance.register(&ctx, "owner").await;
     let bob = instance.register(&ctx, "bob").await;
-    let mut carol = instance.register(&ctx, "carol").await;
+    let carol = instance.register(&ctx, "carol").await;
     let guild = guild_of(&owner, &[&bob, &carol]).await;
     let ch = guild
         .channels
@@ -528,7 +608,7 @@ async fn every_member_gets_the_key_even_late(instance: &Instance) {
         .expect("guild has a default text channel")
         .id;
 
-    owner.restart(&rt, &ctx).await;
+    let owner = owner.restart().await;
     let members = [&owner, &bob, &carol];
     resubscribe(&members).await;
     instance.drop_one_time_keys(carol.account_id).await;
@@ -553,7 +633,7 @@ async fn every_member_gets_the_key_even_late(instance: &Instance) {
     assert_eq!(owed(&owner).len(), 1, "carol's share stays on the list");
 
     // Publishes new one-time keys, so the owner's next try goes through.
-    carol.restart(&rt, &ctx).await;
+    let carol = carol.restart().await;
     carol
         .wait_for_plaintext(first.id, ch, "welcome", "carol reads it at last")
         .await;
@@ -565,7 +645,7 @@ async fn every_member_gets_the_key_even_late(instance: &Instance) {
     let leave = format!("{}/guilds/{}/leave", instance.base, guild.id);
     let left = reqwest::Client::new()
         .post(leave)
-        .bearer_auth(&bob.token)
+        .bearer_auth(bob.net.token())
         .send()
         .await
         .expect("leave guild");
@@ -604,7 +684,7 @@ async fn a_changed_identity_blocks_until_accepted(instance: &Instance) {
     let rt = tokio::runtime::Handle::current();
     let ctx = EguiContext::default();
     let mut alice = instance.register(&ctx, "alice").await;
-    let mut bob = instance.register(&ctx, "bob").await;
+    let bob = instance.register(&ctx, "bob").await;
     alice
         .net
         .send_friend_request(bob.account_id)
@@ -633,13 +713,14 @@ async fn a_changed_identity_blocks_until_accepted(instance: &Instance) {
         .await;
     let old_key = brief(&bob).identity_key;
 
-    bob.reinstall(&rt, &ctx, PASSWORD).await;
+    let bob = Side::new_device(&rt, &ctx, &instance.base, &bob.username, PASSWORD).await;
     let new_key = brief(&bob).identity_key;
     assert_ne!(old_key, new_key);
     open_dm(&bob, alice.account_id).await;
 
     // Alice learns of the new key with the next Ready.
     alice.drop_ws();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     alice.respawn_ws(&rt, &ctx);
     let blocked = |alice: &Side| {
         alice
@@ -653,7 +734,14 @@ async fn a_changed_identity_blocks_until_accepted(instance: &Instance) {
             || "it never was".into(),
         )
         .await;
+    // Nor does an offline start take the key in the cached world for granted.
+    alice.drop_ws();
+    let mut alice = alice.restart().await;
+    assert!(!alice.connection_online());
+    assert!(blocked(&alice));
+    alice.respawn_ws(&rt, &ctx);
     resubscribe(&[&alice, &bob]).await;
+    assert!(blocked(&alice));
     let refused = alice.try_send_chat(ch, "secret").await;
     assert!(refused.is_err(), "sent to a key nobody accepted");
     let while_blocked = bob.send_chat(ch, "it is me").await;
@@ -683,10 +771,9 @@ async fn a_changed_identity_blocks_until_accepted(instance: &Instance) {
 
     // The decision holds: a reconnect does not ask again.
     alice.drop_ws();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     alice.respawn_ws(&rt, &ctx);
-    alice
-        .wait_until("Ready", || alice.connection_online(), || "offline".into())
-        .await;
+    resubscribe(&[&alice]).await;
     assert!(!blocked(&alice));
 
     alice.shutdown().await;

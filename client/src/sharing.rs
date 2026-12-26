@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 
 use crate::crypto::Engine;
-use crate::net::{Net, Refusal, jittered};
+use crate::net::{Net, NetError, jittered};
 use crate::state::trust::normalized;
 use crate::state::{ClientState, Recipients, guard};
 
@@ -69,8 +69,14 @@ impl ClaimWait {
 
 /// The Instance will not relay between us and this account (no Friend, no
 /// co-member), so there is no point in trying again.
-fn is_final(refusal: &Refusal) -> bool {
-    matches!(refusal.status, Some(403 | 404))
+fn is_final(e: &NetError) -> bool {
+    matches!(
+        e,
+        NetError::Status {
+            status: 403 | 404,
+            ..
+        }
+    )
 }
 
 /// Encrypt one message for everybody who may read `channel_id` right now.
@@ -244,10 +250,7 @@ async fn learn_unknown(state: &Arc<Mutex<ClientState>>, net: &Net, channel_id: i
                 claimed.insert(peer, otk);
             }
             Ok((_, None)) => {}
-            Err(e) => eprintln!(
-                "bysyc: claiming keys of account {peer} failed: {}",
-                e.message
-            ),
+            Err(e) => eprintln!("bysyc: claiming keys of account {peer} failed: {e}"),
         }
     }
     claimed
@@ -259,18 +262,24 @@ async fn claim(
     state: &Arc<Mutex<ClientState>>,
     net: &Net,
     peer: i64,
-) -> Result<(String, Option<String>), Refusal> {
+) -> Result<(String, Option<String>), NetError> {
     if let Some(wait) = guard(state).main().and_then(|m| m.claim_waits.get(&peer))
         && Instant::now() < wait.until
     {
-        return Err(Refusal {
-            status: wait.refused.then_some(403),
-            message: "no keys to be had for now".into(),
+        let message = "no keys to be had for now".to_string();
+        return Err(if wait.refused {
+            NetError::Status {
+                status: 403,
+                code: None,
+                message,
+            }
+        } else {
+            NetError::Local(message)
         });
     }
     let claimed = tokio::time::timeout(REQUEST_TIMEOUT, net.claim_otk(peer))
         .await
-        .unwrap_or_else(|_| Err("timed out".to_string().into()));
+        .unwrap_or_else(|_| Err(NetError::Unreachable("timed out".into())));
     if let Some(m) = guard(state).main_mut() {
         let missed = match &claimed {
             Ok(keys) => {
@@ -278,7 +287,7 @@ async fn claim(
                 keys.one_time_key.is_none().then_some(false)
             }
             // Never got there: nothing was counted against us.
-            Err(e) => e.status.map(|_| is_final(e)),
+            Err(e) => matches!(e, NetError::Status { .. }).then(|| is_final(e)),
         };
         if let Some(refused) = missed {
             let wait = ClaimWait::after(m.claim_waits.get(&peer), refused);
@@ -300,7 +309,7 @@ pub(crate) async fn learn_identity(
     state: &Arc<Mutex<ClientState>>,
     net: &Net,
     peer: i64,
-) -> Result<(), Refusal> {
+) -> Result<(), NetError> {
     claim(state, net, peer).await.map(|_| ())
 }
 
@@ -311,14 +320,14 @@ pub(crate) async fn claim_for(
     net: &Net,
     peer: i64,
     identity: &str,
-) -> Result<String, Refusal> {
+) -> Result<String, NetError> {
     let (presented, otk) = claim(state, net, peer).await?;
     if presented != identity {
-        return Err("the account presents another identity key"
-            .to_string()
-            .into());
+        return Err(NetError::Local(
+            "the account presents another identity key".into(),
+        ));
     }
-    otk.ok_or_else(|| "the account has no one-time keys left".to_string().into())
+    otk.ok_or_else(|| NetError::Local("the account has no one-time keys left".into()))
 }
 
 /// Wrap and mail `shares`. Each one stays owed until the Instance took it,
@@ -345,7 +354,7 @@ async fn deliver(
     futures_util::stream::iter(by_peer)
         .for_each_concurrent(PARALLEL_PEERS, |(peer, shares)| async move {
             for (identity, session_id) in shares {
-                let sent: Result<(), Refusal> = async {
+                let sent: Result<(), NetError> = async {
                     let otk = if engine.has_olm_session(peer, &identity) {
                         None
                     } else if let Some(otk) = claimed.get(&peer) {
@@ -355,10 +364,10 @@ async fn deliver(
                     };
                     let content = engine
                         .wrap_share(me, channel_id, peer, &session_id, otk.as_deref())
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| NetError::Local(e.to_string()))?;
                     tokio::time::timeout(REQUEST_TIMEOUT, net.post_mailbox(peer, &content))
                         .await
-                        .map_err(|_| "timed out".to_string())?
+                        .map_err(|_| NetError::Unreachable("timed out".into()))?
                 }
                 .await;
                 match sent {
@@ -369,8 +378,7 @@ async fn deliver(
                     Err(e) => {
                         eprintln!(
                             "bysyc: sharing the key of channel {channel_id} with account \
-                             {peer} failed, will retry: {}",
-                            e.message
+                             {peer} failed, will retry: {e}"
                         );
                         break;
                     }
@@ -408,7 +416,7 @@ pub async fn check_own_identity(state: Arc<Mutex<ClientState>>, net: Net) {
 mod tests {
     use super::*;
     use crate::crypto::MemKeyStore;
-    use crate::state::{EngineBoot, apply_server_msg};
+    use crate::state::apply_server_msg;
     use crate::store::Store;
     use bysyc_common::protocol::{
         AccountBrief, AccountInfo, ChannelInfo, ChannelKind, DmChannel, WsServerBody, WsServerMsg,
@@ -498,10 +506,7 @@ mod tests {
     fn world(bob: &Engine) -> (Arc<Mutex<ClientState>>, Arc<Engine>) {
         let state: Arc<Mutex<ClientState>> = Arc::default();
         let mine = Arc::new(engine());
-        guard(&state).pending_engine = Some(EngineBoot {
-            engine: Arc::clone(&mine),
-            outbound: HashSet::new(),
-        });
+        guard(&state).pending_engine = Some(Arc::clone(&mine));
         let peer = AccountBrief {
             id: BOB,
             username: "bob".into(),
