@@ -451,13 +451,18 @@ impl Store {
 
     /// Keep a mailbox item, or replace it by its opened form, until its
     /// session share is imported. It may be acked once this returned `Ok`.
+    /// The Instance delivers an item again if it missed the ack; that never
+    /// replaces the opened form, which can be made only once.
     pub fn hold_mail(&self, mail: &HeldMail) -> Result<(), String> {
         self.durable(|conn| {
             let tx = conn.unchecked_transaction()?;
             conn.prepare_cached(
-                "INSERT OR REPLACE INTO held_mail(
+                "INSERT INTO held_mail(
                      item_id, sender_id, content, opened, created_at_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(item_id) DO UPDATE SET
+                     content = excluded.content, opened = excluded.opened
+                 WHERE excluded.opened",
             )?
             .execute(params![
                 mail.item_id,
@@ -1159,6 +1164,8 @@ mod tests {
         assert_eq!(held[0], mail(1, 9, b"theirs", false));
         assert_eq!(held[1].item_id, 7, "the oldest of the busy sender went");
         s.hold_mail(&mail(1, 9, b"sealed", true)).unwrap();
+        assert_eq!(s.held_mail()[0], mail(1, 9, b"sealed", true));
+        s.hold_mail(&mail(1, 9, b"theirs", false)).unwrap();
         assert_eq!(s.held_mail()[0], mail(1, 9, b"sealed", true));
         s.drop_held_mail(1).unwrap();
         assert_eq!(s.held_mail().len() as i64, MAX_HELD_MAIL);

@@ -977,6 +977,25 @@ mod tests {
         assert_eq!(f.plaintext(msg).as_deref(), Some("hello guild"));
     }
 
+    /// The ack got lost, so the Instance delivers the item again.
+    #[test]
+    fn a_share_delivered_twice_while_it_waits_is_not_lost() {
+        let bob = Peer::new(BOB);
+        let mut f = Fixture::new(&bob);
+        let content = f.encrypt(&bob, GENERAL, &chat("hello guild"));
+        let item = f.share(&bob, GENERAL);
+        f.apply(WsServerBody::MailboxAppend(item.clone()));
+        f.acks();
+        f.restart(&bob, vec![item.clone()]);
+        assert_eq!(f.acks(), vec![item.id]);
+
+        f.apply(WsServerBody::GuildJoined {
+            guild: guild(&[&bob]),
+        });
+        let msg = f.deliver(BOB, GENERAL, &content);
+        assert_eq!(f.plaintext(msg).as_deref(), Some("hello guild"));
+    }
+
     #[test]
     fn a_session_key_is_held_until_it_is_stored() {
         use std::sync::atomic::Ordering::Relaxed;
