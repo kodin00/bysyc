@@ -1,13 +1,13 @@
 //! bysyc client entry point: one tokio runtime for all background work, the
-//! local SQLite store, shared client state, and the eframe window.
+//! data directory, shared client state, and the eframe window.
 
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 
+use bysyc_client::accounts::DataDir;
 use bysyc_client::app::BysycApp;
 use bysyc_client::state::ClientState;
-use bysyc_client::store::Store;
 
 /// Rasterize the decaying-gear icon from `assets/icon.svg` for the window.
 ///
@@ -45,9 +45,7 @@ fn main() -> eframe::Result<()> {
         .expect("bysyc: start tokio runtime");
     let handle = rt.handle().clone();
 
-    let store = Arc::new(Mutex::new(
-        Store::open_default().expect("bysyc: open local database"),
-    ));
+    let data = DataDir::open_default().expect("bysyc: open the data directory");
     let client_state = Arc::new(Mutex::new(ClientState::new()));
 
     let viewport = egui::ViewportBuilder::default()
@@ -69,7 +67,9 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         "bysyc",
         options,
-        Box::new(|cc| Ok(Box::new(BysycApp::new(cc, client_state, store, handle)))),
+        Box::new(|cc| {
+            Ok(Box::new(BysycApp::new(cc, client_state, data, handle)?) as Box<dyn eframe::App>)
+        }),
     );
     drop(rt);
     result

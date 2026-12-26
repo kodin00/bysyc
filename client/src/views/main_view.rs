@@ -299,7 +299,7 @@ pub fn show(app: &mut BysycApp, ui: &mut egui::Ui) {
         rt,
         login: _,
         main_view,
-        net_task: _,
+        sessions: _,
     } = app;
     let ctx = ui.ctx().clone();
 
@@ -515,7 +515,7 @@ fn nav(
 
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
         if ui.button("Log out").clicked() {
-            logout(state, store, rt);
+            crate::session::sign_out(state, store, rt);
         }
         if ui.button("Settings").clicked() {
             mv.settings_open = !mv.settings_open;
@@ -635,29 +635,6 @@ fn spawn_guild_rest<F, Fut>(
         }
         ctx.request_repaint();
     });
-}
-
-fn logout(state: &Arc<Mutex<ClientState>>, store: &Arc<Mutex<Store>>, rt: &tokio::runtime::Handle) {
-    let taken = {
-        let st = guard(state);
-        st.main()
-            .map(|m| (m.account.username.clone(), m.net.clone()))
-    };
-    let (username, handle) = taken.unwrap_or_else(|| (String::new(), None));
-
-    // Generation bump makes the WS loop stop reconnecting.
-    guard(state).sign_out_local("Signed out.");
-
-    if !username.is_empty() {
-        crate::store::token_delete(&username);
-        let s = guard(store);
-        let _ = s.del_setting("username");
-    }
-    if let Some(h) = handle {
-        rt.spawn(async move {
-            let _ = h.net.logout().await;
-        });
-    }
 }
 
 /// "+ dm" picker: friends list → open (or reuse) a DM and select it.
@@ -2291,8 +2268,10 @@ fn message_row(
     mv.row_heights.insert(row.id, h);
 }
 
-/// Fetch a page of history into the cache + store. `before == None` fetches
-/// the newest page (seeding from the local cache first).
+/// Show a page of history. `before == None` opens the channel: what is
+/// stored locally appears at once, and unless the connection already caught
+/// the channel up, its newest messages are requested. Otherwise the page
+/// above `before` is fetched.
 fn fetch_history(
     state: &Arc<Mutex<ClientState>>,
     store: &Arc<Mutex<Store>>,
@@ -2302,63 +2281,57 @@ fn fetch_history(
     ch: i64,
     before: Option<i64>,
 ) {
-    let Some(h) = net_handle(state) else { return };
-
-    if before.is_none() {
-        let local = guard(store).messages_for(ch, None, 200);
-        if !local.is_empty() {
-            {
-                let mut st = guard(state);
-                if let Some(m) = st.main_mut() {
-                    m.merge_messages(ch, local);
-                }
-            }
-            // Seed the plaintext cache for the locally-cached page in one
-            // batch (pages fetched on the runtime thread cannot reach
-            // this view; the render loop's cache-miss fallback covers
-            // those rows as they scroll into view).
-            seed_plaintexts(mv, state, store, ch);
+    let (net, connection) = {
+        let mut st = guard(state);
+        let Some(m) = st.main_mut() else { return };
+        if before.is_none() {
+            let local = guard(store).messages_for(ch, None, 200);
+            m.merge_messages(ch, local);
         }
+        // A caught-up channel needs no request to open.
+        let connection = m
+            .history
+            .connection
+            .filter(|_| !m.history.channels.contains(&ch));
+        if before.is_none() && connection.is_none() {
+            m.has_more.entry(ch).or_insert(true);
+        }
+        (m.net.as_ref().map(|h| h.net.clone()), connection)
+    };
+    if before.is_none() {
+        // Seed the plaintext cache for the locally-cached page in one batch
+        // (pages fetched on the runtime thread cannot reach this view; the
+        // render loop's cache-miss fallback covers those rows as they
+        // scroll into view), and rebuild the attachment chips.
+        seed_plaintexts(mv, state, store, ch);
+        crate::state::stage_backfill(state, store, ctx, ch);
     }
 
-    let state = Arc::clone(state);
-    let store = Arc::clone(store);
-    let ctx = ctx.clone();
+    let Some(net) = net.or_else(|| crate::session::saved_net(store)) else {
+        return;
+    };
+    let history = crate::history::History {
+        state: Arc::clone(state),
+        store: Arc::clone(store),
+        ctx: ctx.clone(),
+        net,
+    };
     rt.spawn(async move {
-        match h.net.channel_messages(ch, before, 50).await {
-            Ok(page) => {
-                {
-                    let s = guard(&store);
-                    let _ = s.insert_message_page(&page.messages);
-                }
-                {
-                    let mut st = guard(&state);
-                    if let Some(m) = st.main_mut() {
-                        m.merge_messages(ch, page.messages);
-                        m.has_more.insert(ch, page.has_more);
-                    }
-                }
-                // Rows that arrived before their Megolm session share get a
-                // second chance now that this page is cached.
-                {
-                    let mut st = guard(&state);
-                    if let Some(m) = st.main_mut() {
-                        m.backfill_plaintexts(&store, ch);
-                    }
-                }
-            }
-            Err(e) => {
-                if let Some(m) = guard(&state).main_mut() {
-                    // Mark the fetch resolved: the chat view's initial
-                    // spinner gates on `has_more` being unset and would
-                    // otherwise spin forever. `true` leaves "Load older"
-                    // available for a retry.
-                    m.has_more.insert(ch, true);
-                    m.notice = Some(e);
-                }
-            }
+        let result = match (before, connection) {
+            (Some(before), _) => history.load_older(ch, before).await,
+            (None, Some(connection)) => history.sync(connection, ch, true).await,
+            (None, None) => return,
+        };
+        if let Err(e) = result
+            && let Some(m) = guard(&history.state).main_mut()
+        {
+            // Mark the fetch resolved: the chat view's initial spinner
+            // gates on `has_more` being unset and would otherwise spin
+            // forever. `true` leaves "Load older" available for a retry.
+            m.has_more.insert(ch, true);
+            m.notice = Some(e.to_string());
         }
-        ctx.request_repaint();
+        history.ctx.request_repaint();
     });
 }
 

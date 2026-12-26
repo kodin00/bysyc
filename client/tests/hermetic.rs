@@ -400,7 +400,82 @@ async fn two_accounts_full_flow_hermetic() {
     )
     .await;
 
-    // ---- 5. Teardown -------------------------------------------------------
+    // ---- 5. Absence, restart, another device --------------------------------
+    // a loses the network. Meanwhile b deletes a message a holds and sends
+    // new ones, the last of them in the guild.
+    a.drop_ws();
+    b.net
+        .delete_message(dm_ch, dto2.id)
+        .await
+        .expect("b deletes its reply");
+    let missed_dm = b.send_chat(dm_ch, "while you were out").await;
+    let missed_guild = b.send_chat(text_channel.id, "guild, too").await;
+
+    // a restarts the app offline: the world and old messages are there.
+    let mut a = a.restart().await;
+    assert!(!a.connection_online());
+    assert!(
+        a.with_main(|m| {
+            m.friends.iter().any(|f| f.id == b_id)
+                && m.dms.iter().any(|d| d.channel.id == dm_ch)
+                && m.guilds.iter().any(|g| g.id == guild_id)
+        })
+        .unwrap(),
+        "the cached world must open offline"
+    );
+    let held = |side: &Side, channel| -> Vec<i64> {
+        let store = bysyc_client::state::guard(&side.store);
+        let rows = store.messages_for(channel, None, 100);
+        rows.iter().map(|m| m.id).collect()
+    };
+    assert_eq!(held(&a, dm_ch), [dto1.id, dto2.id, dto3.id]);
+
+    // Back online, everything missed arrives, decrypted, exactly once.
+    a.respawn_ws(&rt, &ctx);
+    a.wait_for_plaintext(
+        missed_dm.id,
+        dm_ch,
+        "while you were out",
+        "a decrypts the DM sent during the absence",
+    )
+    .await;
+    a.wait_for_plaintext(
+        missed_guild.id,
+        text_channel.id,
+        "guild, too",
+        "a decrypts the guild message sent during the absence",
+    )
+    .await;
+    assert_eq!(held(&a, dm_ch), [dto1.id, dto3.id, missed_dm.id]);
+    assert_eq!(held(&a, text_channel.id), [dto4.id, missed_guild.id]);
+    assert!(
+        a.with_main(|m| m.unread.contains(&dm_ch) && m.unread.contains(&text_channel.id))
+            .unwrap(),
+        "missed messages are unread"
+    );
+
+    // a signs in on another device: the first one is signed out for good, at
+    // the latest when it reconnects.
+    let a2 = Side::new_device(&rt, &ctx, &base, &name_a, &password).await;
+    a.drop_ws();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.respawn_ws(&rt, &ctx);
+    a.wait_until(
+        "the first device signs out",
+        || !a.is_logged_in(),
+        || "a is still logged in".into(),
+    )
+    .await;
+    assert_eq!(a2.account_id, a_id);
+    a2.wait_until(
+        "the new device is online",
+        || a2.connection_online(),
+        || "a2 never got Ready".into(),
+    )
+    .await;
+    let a = a2;
+
+    // ---- 6. Teardown -------------------------------------------------------
     a.shutdown().await;
     b.shutdown().await;
     server_task.abort();

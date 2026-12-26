@@ -138,6 +138,25 @@ pub(super) fn stage_crypto_job(
     }
 }
 
+/// Decrypt the rows of `channel_id` that have no plaintext yet, behind
+/// whatever is already queued (session shares from the mailbox included).
+pub fn stage_backfill(
+    state: &Arc<Mutex<ClientState>>,
+    store: &Arc<Mutex<Store>>,
+    ctx: &Context,
+    channel_id: i64,
+) {
+    let (q, generation) = {
+        let st = guard(state);
+        (Arc::clone(&st.jobs), st.ws_generation)
+    };
+    let job = CryptoJob::Backfill {
+        generation,
+        channel_id,
+    };
+    stage_crypto_job(&q, job, state, store, ctx);
+}
+
 /// Everything a worker thread needs: the queue (for the follow-up jobs it
 /// stages itself) plus the world handles it gathers from and publishes to.
 struct CryptoWorker {

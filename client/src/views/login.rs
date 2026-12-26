@@ -1,23 +1,17 @@
 //! Login / registration view.
 //!
 //! Submitting — the button, or Enter in the last field (Enter in the
-//! earlier fields advances focus to the next one) — flips the phase to
-//! `Connecting` and runs the auth call on the tokio runtime; the task
-//! persists the token (secrets file) + instance URL and username (SQLite
-//! settings) and starts the WS gateway on success, or restores the
-//! `Disconnected` phase with an error message on failure. The UI thread
-//! never blocks.
-
-use std::sync::{Arc, Mutex};
+//! earlier fields advances focus to the next one) — hands the form to
+//! [`Sessions::sign_in`](crate::session::Sessions::sign_in) on the tokio
+//! runtime, which reports progress and failures through the shared state.
+//! The UI thread never blocks.
 
 use eframe::egui;
 
-use bysyc_common::protocol::{LoginRequest, RegisterRequest};
-
+use crate::accounts::{normalize_instance, sends_in_clear};
 use crate::app::BysycApp;
-use crate::net::{self, Net};
-use crate::state::{ClientState, Phase, guard};
-use crate::store::{self, Store};
+use crate::session::{Credentials, MIN_PASSWORD_CHARS};
+use crate::state::{Phase, guard};
 
 /// Local (view-lifetime) input fields.
 pub struct LoginView {
@@ -26,6 +20,9 @@ pub struct LoginView {
     pub password: String,
     pub invite_code: String,
     pub register: bool,
+    /// The unencrypted Instance the person agreed to sign in to. Typing
+    /// another URL asks again.
+    pub clear_accepted: Option<String>,
 }
 
 impl LoginView {
@@ -36,7 +33,50 @@ impl LoginView {
             password: String::new(),
             invite_code: String::new(),
             register: false,
+            clear_accepted: None,
         }
+    }
+
+    /// The Instance in the URL field, if signing in to it would send the
+    /// password over the network unencrypted.
+    fn clear_instance(&self) -> Option<String> {
+        normalize_instance(&self.server_url)
+            .ok()
+            .filter(|url| sends_in_clear(url))
+    }
+
+    fn password_too_short(&self) -> bool {
+        self.register && self.password.chars().count() < MIN_PASSWORD_CHARS
+    }
+
+    /// The form, ready to send, or what is wrong with it.
+    fn credentials(&self) -> Result<Credentials, String> {
+        let username = self.username.trim();
+        let invite_code = self.invite_code.trim();
+        if self.server_url.trim().is_empty()
+            || username.is_empty()
+            || self.password.is_empty()
+            || (self.register && invite_code.is_empty())
+        {
+            return Err("fill in every field".into());
+        }
+        let instance = normalize_instance(&self.server_url)?;
+        if self.password_too_short() {
+            return Err(format!(
+                "the password needs at least {MIN_PASSWORD_CHARS} characters"
+            ));
+        }
+        if sends_in_clear(&instance) && self.clear_accepted.as_ref() != Some(&instance) {
+            return Err(
+                "this Instance URL is not encrypted — use https://, or confirm below".into(),
+            );
+        }
+        Ok(Credentials {
+            instance,
+            username: username.to_string(),
+            password: self.password.clone(),
+            invite_code: self.register.then(|| invite_code.to_string()),
+        })
     }
 }
 
@@ -46,128 +86,10 @@ fn enter_pressed(ui: &egui::Ui, response: &egui::Response) -> bool {
     response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
-/// Every field the active tab requires is non-empty.
-fn complete(login: &LoginView) -> bool {
-    !login.server_url.trim().trim_end_matches('/').is_empty()
-        && !login.username.trim().is_empty()
-        && !login.password.is_empty()
-        && (!login.register || !login.invite_code.trim().is_empty())
-}
-
-/// Validate the form and start the auth flow — the single path shared by
-/// the submit button and Enter in the last field.
-fn submit(
-    state: &Arc<Mutex<ClientState>>,
-    store: &Arc<Mutex<Store>>,
-    rt: &tokio::runtime::Handle,
-    login: &mut LoginView,
-    ctx: &egui::Context,
-) {
-    let base = login.server_url.trim().trim_end_matches('/').to_string();
-    let username = login.username.trim().to_string();
-    let password = login.password.clone();
-    let invite = login.invite_code.trim().to_string();
-    let register = login.register;
-
-    if !complete(login) {
-        guard(state).login_error = Some("fill in every field".into());
-        return;
-    }
-
-    {
-        let mut st = guard(state);
-        st.login_error = None;
-        st.phase = Phase::Connecting("Signing in…".into());
-    }
-    login.password.clear();
-
-    let state = Arc::clone(state);
-    let store = Arc::clone(store);
-    let rt_in_task = rt.clone();
-    let ctx = ctx.clone();
-    rt.spawn(async move {
-        // A different account signing in on this device owns the
-        // pickled crypto state; drop it before the new engine
-        // opens the store (the pickle passphrase is per-username
-        // in the secrets file, so a stale pickle can only fail
-        // to decrypt). ADR 0001: one device per account.
-        {
-            let s = guard(&store);
-            if let Some(prev) = s.setting("username")
-                && prev != username
-            {
-                let _ = s.clear_pickles();
-                let _ = s.del_setting("outbound_channels");
-            }
-        }
-        // The engine must exist before registration (it supplies
-        // the identity key) and before the first WS Ready (it
-        // decrypts the mailbox batch of session shares that
-        // Ready carries).
-        let (engine, outbound) = match store::bootstrap_engine(&store, &username) {
-            Ok(boot) => boot,
-            Err(e) => {
-                eprintln!("bysyc: {e}");
-                let mut st = guard(&state);
-                st.phase = Phase::Disconnected;
-                st.login_error = Some("cannot open the local crypto store".into());
-                ctx.request_repaint();
-                return;
-            }
-        };
-        let net = Net::new(&base);
-        let result = if register {
-            net.register(&RegisterRequest {
-                username: username.clone(),
-                password: password.clone(),
-                invite_code: invite.clone(),
-                identity_key: engine.identity_key(),
-            })
-            .await
-        } else {
-            net.login(&LoginRequest {
-                username: username.clone(),
-                password: password.clone(),
-            })
-            .await
-        };
-        match result {
-            Ok(tr) => {
-                {
-                    let mut st = guard(&state);
-                    st.pending_engine = Some(crate::state::EngineBoot {
-                        engine: engine.clone(),
-                        outbound,
-                    });
-                }
-                {
-                    let s = guard(&store);
-                    let _ = s.set_setting("server_url", &base);
-                    let _ = s.set_setting("username", &tr.account.username);
-                }
-                let _ = store::token_set(&tr.account.username, &tr.token);
-                // Publish the identity key (login path; register
-                // carried it in the request body already) and a
-                // batch of one-time keys so peers can open Olm
-                // sessions with us immediately.
-                let authed = Net::authenticated(&base, &tr.token);
-                net::publish_keys(&authed, &engine).await;
-                net::spawn_ws(&rt_in_task, state, store, ctx.clone(), base, tr.token);
-            }
-            Err(e) => {
-                let mut st = guard(&state);
-                st.phase = Phase::Disconnected;
-                st.login_error = Some(e);
-            }
-        }
-        ctx.request_repaint();
-    });
-}
-
 pub fn show(app: &mut BysycApp, ui: &mut egui::Ui) {
     let BysycApp {
         state,
-        store,
+        sessions,
         rt,
         login,
         ..
@@ -256,28 +178,103 @@ pub fn show(app: &mut BysycApp, ui: &mut egui::Ui) {
                 }
             });
 
+        if login.password_too_short() && !login.password.is_empty() {
+            ui.weak(format!(
+                "Choose a password of at least {MIN_PASSWORD_CHARS} characters."
+            ));
+        }
+        if let Some(instance) = login.clear_instance() {
+            ui.add_space(8.0);
+            ui.colored_label(
+                egui::Color32::ORANGE,
+                "This Instance URL starts with http://. Your password and session would cross \
+                 the network unencrypted, readable by anyone in between.",
+            );
+            let mut accepted = login.clear_accepted.as_ref() == Some(&instance);
+            if ui
+                .checkbox(&mut accepted, "I understand, sign in without encryption")
+                .changed()
+            {
+                login.clear_accepted = accepted.then_some(instance);
+            }
+        }
+
         ui.add_space(12.0);
         let submit_label = if login.register {
             "Create account"
         } else {
             "Sign in"
         };
+        let form = login.credentials();
         let clicked = ui
-            .add_enabled(!busy && complete(login), egui::Button::new(submit_label))
+            .add_enabled(!busy && form.is_ok(), egui::Button::new(submit_label))
             .clicked();
 
         if let Some(s) = &status {
             ui.add_space(8.0);
             ui.spinner();
             ui.weak(s);
+            // A saved session stays saved; this only frees the form.
+            if ui.button("Cancel").clicked() {
+                guard(state).sign_out_local("");
+            }
         }
         if let Some(e) = &error {
             ui.add_space(8.0);
             ui.colored_label(egui::Color32::RED, e);
         }
 
-        if clicked || submit_form {
-            submit(state, store, rt, login, ui.ctx());
+        if !busy && (clicked || submit_form) {
+            match form {
+                Ok(form) => {
+                    login.password.clear();
+                    let sessions = sessions.clone();
+                    rt.spawn(async move { sessions.sign_in(form).await });
+                }
+                Err(e) => guard(state).login_error = Some(e),
+            }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(url: &str, password: &str, register: bool) -> LoginView {
+        LoginView {
+            username: " ann ".into(),
+            password: password.into(),
+            invite_code: "code".into(),
+            register,
+            ..LoginView::new(Some(url.into()))
+        }
+    }
+
+    #[test]
+    fn only_registration_enforces_a_password_length() {
+        let url = "https://chat.example.com/";
+        assert!(form(url, "1234567", true).credentials().is_err());
+        // Characters count, not bytes.
+        assert!(form(url, "ééééééé", true).credentials().is_err());
+        let ok = form(url, "12345678", true).credentials().unwrap();
+        assert_eq!(ok.instance, "https://chat.example.com");
+        assert_eq!(ok.username, "ann");
+        assert_eq!(ok.invite_code.as_deref(), Some("code"));
+
+        let login = form(url, "old", false).credentials().unwrap();
+        assert_eq!(login.invite_code, None);
+    }
+
+    #[test]
+    fn unencrypted_instances_need_a_confirmation_each() {
+        let mut login = form("http://chat.example.com", "12345678", false);
+        assert!(login.credentials().is_err());
+        login.clear_accepted = login.clear_instance();
+        assert!(login.credentials().is_ok());
+        login.server_url = "http://other.example.com".into();
+        assert!(login.credentials().is_err());
+        login.server_url = "http://127.0.0.1:8080".into();
+        assert!(login.credentials().is_ok());
+    }
 }

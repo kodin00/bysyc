@@ -40,6 +40,7 @@ use crate::store::Store;
 
 mod apply;
 mod worker;
+mod world;
 
 // `backfill_plaintexts` (below, on MainState) hands off to the file-envelope
 // helpers that live in `apply`; bring them in by the short names the rest of
@@ -49,6 +50,8 @@ use apply::{load_file_envelopes, retry_undecrypted};
 // Re-export the public items that moved into the submodules so every
 // `crate::state::*` / `state::*` call site continues to resolve unchanged.
 pub use apply::{apply_server_msg, file_row_text, human_size, is_image_name};
+pub use worker::stage_backfill;
+pub use world::World;
 
 /// Current Unix time in whole milliseconds.
 pub fn now_ms() -> i64 {
@@ -249,6 +252,8 @@ pub struct MainState {
     pub audio_output: Option<String>,
     /// Last admin-minted registration invite code (shown + copied in Settings).
     pub reg_invite: Option<String>,
+    /// Which channels are caught up on the current connection.
+    pub history: crate::history::Caught,
 }
 
 impl MainState {
@@ -304,6 +309,7 @@ impl MainState {
             audio_input: None,
             audio_output: None,
             reg_invite: None,
+            history: Default::default(),
         }
     }
 
@@ -425,6 +431,17 @@ impl MainState {
         let v = self.messages.entry(channel_id).or_default();
         v.extend(fresh);
         sort_messages(v);
+    }
+
+    /// Drop cached messages older than `floor`: something is missing right
+    /// below it, and rows from before the gap would read as contiguous.
+    pub fn forget_below(&mut self, channel_id: i64, floor: i64) {
+        if let Some(v) = self.messages.get_mut(&channel_id) {
+            v.retain(|m| m.id < 0 || m.id >= floor);
+        }
+        if let Some(ids) = self.known_ids.get_mut(&channel_id) {
+            ids.retain(|&id| id >= floor);
+        }
     }
 
     /// Replace the friend graph from a fresh `GET /friends`.
@@ -589,6 +606,8 @@ pub struct ClientState {
     pub login_error: Option<String>,
     /// Engine staged by login/restore, consumed by the first WS `Ready`.
     pub pending_engine: Option<EngineBoot>,
+    /// Store of the Account that just signed in, for the UI to switch to.
+    pub store: Option<Arc<Mutex<Store>>>,
     /// Deferred crypto/store work drained by the crypto worker
     /// (see [`stage_crypto_job`]); owned here so each session has its own
     /// worker lifecycle and stale jobs die with the generation.
@@ -602,6 +621,7 @@ impl ClientState {
             ws_generation: 0,
             login_error: None,
             pending_engine: None,
+            store: None,
             jobs: Arc::new(worker::CryptoQueue::default()),
         }
     }
