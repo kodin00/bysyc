@@ -1519,7 +1519,9 @@ mod tests {
         publish_keys(&net, &store, &engine).await.unwrap_err();
         assert!(stub.facts().otks.is_empty());
         publish_keys(&net, &store, &engine).await.unwrap();
-        let log = stub.facts().log.clone();
+        // The first sign-in may still be fetching history.
+        let mut log = stub.facts().log.clone();
+        log.retain(|request| request.contains(" /keys/"));
         assert_eq!(
             log,
             [
