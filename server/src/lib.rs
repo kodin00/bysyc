@@ -19,7 +19,8 @@ pub mod ws;
 
 pub use config::Config;
 pub use db::{AppState, bootstrap, connect_pool, make_invite, migrate};
-pub use routes::router;
+pub use rate_limit::AuthLimits;
+pub use routes::{router, router_with};
 
 pub async fn boot(config: &Config) -> anyhow::Result<db::AppState> {
     let pg = db::connect_pool(&config.database_url, config.db_max_connections).await?;

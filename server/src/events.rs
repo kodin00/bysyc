@@ -4,6 +4,10 @@
 //! `chan:{id}` for each channel its account can read. REST handlers publish
 //! here; the owning WS connection forwards to the client.
 //!
+//! `ctl:{id}` carries [`Control`] messages for the account's gateway
+//! connections themselves. They steer the connection and never reach the
+//! client.
+//!
 //! Bodies are taken by value and serialized exactly once per broadcast; the
 //! payload bytes are then reused for every PUBLISH, so an N-account fan-out
 //! costs one pipelined Redis round trip, not N awaited publishes. Publishes
@@ -11,6 +15,32 @@
 //! so they never queue behind session/presence traffic.
 
 use bysyc_common::protocol::{WsServerBody, WsServerMsg};
+use serde::{Deserialize, Serialize};
+
+/// An instruction to the gateway connections of one account, whichever
+/// process holds them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Control {
+    /// This session ended (logout, or a newer sign-in replaced it): close the
+    /// connections opened with it. Carries the stored session id, not the
+    /// token.
+    SessionEnded { session: String },
+    /// Connection `conn` is now the account's live one: older ones close.
+    Connected { conn: String },
+    /// The account lost access to these channels: stop forwarding their
+    /// events at once.
+    ChannelsRevoked { channels: Vec<i64> },
+}
+
+/// The Redis topic and payload for one [`Control`] message, for callers that
+/// publish it inside their own pipeline.
+pub(crate) fn control_publish(account_id: i64, control: &Control) -> (String, String) {
+    (
+        format!("ctl:{account_id}"),
+        serde_json::to_string(control).expect("Control serializes"),
+    )
+}
 
 /// The exact envelope every publish here puts on the wire: a `WsServerMsg`
 /// (body only — the envelope carries no server-side sequence number since
@@ -81,6 +111,13 @@ impl FanOut {
     pub fn account(mut self, account_id: i64, body: WsServerBody) -> Self {
         self.pipe
             .publish(format!("acct:{account_id}"), event_json(body));
+        self
+    }
+
+    /// Queue one [`Control`] message for `account_id`'s connections.
+    pub fn control(mut self, account_id: i64, control: &Control) -> Self {
+        let (topic, payload) = control_publish(account_id, control);
+        self.pipe.publish(topic, payload);
         self
     }
 

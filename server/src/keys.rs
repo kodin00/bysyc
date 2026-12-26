@@ -5,6 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use base64::Engine as _;
 use bysyc_common::protocol::{ClaimedKeys, UploadOtkRequest};
 use serde::Deserialize;
 
@@ -25,6 +26,18 @@ pub fn router() -> Router<AppState> {
 #[derive(Deserialize)]
 struct PutIdentityRequest {
     identity_key: String,
+}
+
+/// `key` must be the base64 (padded or not) of a 32-byte Curve25519 public
+/// key.
+pub(crate) fn check_key(key: &str) -> ApiResult<()> {
+    let decoded =
+        base64::engine::general_purpose::STANDARD_NO_PAD.decode(key.trim_end_matches('='));
+    if key.len() <= 44 && decoded.is_ok_and(|bytes| bytes.len() == 32) {
+        Ok(())
+    } else {
+        Err(ApiError::invalid("key must be 32 bytes in base64"))
+    }
 }
 
 async fn put_identity(
