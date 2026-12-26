@@ -27,7 +27,7 @@
 //! drains with [`TurnClient::take_sends`] after every interaction.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -281,7 +281,8 @@ impl StunBuilder {
     }
 
     fn xor_peer_address(self, addr: SocketAddr) -> Self {
-        self.attr(ATTR_XOR_PEER_ADDRESS, &encode_xor_address(addr))
+        let value = encode_xor_address(addr, &self.trans_id);
+        self.attr(ATTR_XOR_PEER_ADDRESS, &value)
     }
 
     fn channel_number(self, number: u16) -> Self {
@@ -336,58 +337,28 @@ impl StunBuilder {
     }
 }
 
-/// `XOR-*-ADDRESS` value bytes for `addr` (IPv4/IPv6, RFC 5389 §15.2).
-fn encode_xor_address(addr: SocketAddr) -> Vec<u8> {
-    let port = addr.port() ^ ((u16::from(STUN_MAGIC[0]) << 8) | u16::from(STUN_MAGIC[1]));
-    let (family, xip): (u8, Vec<u8>) = match addr.ip() {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            (
-                0x01,
-                vec![
-                    o[0] ^ STUN_MAGIC[0],
-                    o[1] ^ STUN_MAGIC[1],
-                    o[2] ^ STUN_MAGIC[2],
-                    o[3] ^ STUN_MAGIC[3],
-                ],
-            )
-        }
-        std::net::IpAddr::V6(v6) => {
-            // XOR with the magic cookie plus its RFC 5389 expansion.
-            let xor_key: [u8; 16] = [
-                0x21,
-                0x12,
-                0xA4,
-                0x42,
-                STUN_MAGIC[0],
-                STUN_MAGIC[1],
-                STUN_MAGIC[2],
-                STUN_MAGIC[3],
-                STUN_MAGIC[0],
-                STUN_MAGIC[1],
-                STUN_MAGIC[2],
-                STUN_MAGIC[3],
-                STUN_MAGIC[0],
-                STUN_MAGIC[1],
-                STUN_MAGIC[2],
-                STUN_MAGIC[3],
-            ];
-            (
-                0x02,
-                v6.octets()
-                    .iter()
-                    .zip(xor_key.iter())
-                    .map(|(a, b)| a ^ b)
-                    .collect(),
-            )
-        }
+/// `XOR-*-ADDRESS` value bytes for `addr` in the message `trans_id`
+/// (IPv4/IPv6, RFC 5389 §15.2).
+fn encode_xor_address(addr: SocketAddr, trans_id: &[u8; 12]) -> Vec<u8> {
+    let key = xor_key(trans_id);
+    let (family, ip) = match addr.ip() {
+        IpAddr::V4(v4) => (0x01, v4.octets().to_vec()),
+        IpAddr::V6(v6) => (0x02, v6.octets().to_vec()),
     };
-    let mut out = Vec::with_capacity(4 + xip.len());
-    out.push(0);
-    out.push(family);
-    out.extend_from_slice(&port.to_be_bytes());
-    out.extend_from_slice(&xip);
+    let port = addr.port().to_be_bytes();
+    let mut out = vec![0, family];
+    out.extend(port.iter().zip(&key).map(|(a, b)| a ^ b));
+    out.extend(ip.iter().zip(&key).map(|(a, b)| a ^ b));
     out
+}
+
+/// What addresses are XORed with: the magic cookie, then the transaction id
+/// (IPv4 addresses and ports only reach the cookie).
+fn xor_key(trans_id: &[u8; 12]) -> [u8; 16] {
+    let mut key = [0; 16];
+    key[..4].copy_from_slice(&STUN_MAGIC);
+    key[4..].copy_from_slice(trans_id);
+    key
 }
 
 /// Decoded STUN message (minimal surface we need).
@@ -458,44 +429,17 @@ impl<'a> StunMsg<'a> {
     }
 
     fn xor_addr(&self, want: u16) -> Option<SocketAddr> {
+        let key = xor_key(&self.trans_id);
         let v = self.attr(want)?;
-        if v.len() < 4 {
-            return None;
+        let (&[_, family, p0, p1], ip) = v.split_first_chunk()?;
+        let port = u16::from_be_bytes([p0 ^ key[0], p1 ^ key[1]]);
+        let mut o = [0u8; 16];
+        for (i, byte) in ip.iter().zip(&key).map(|(a, b)| a ^ b).enumerate() {
+            o[i] = byte;
         }
-        let port = u16::from_be_bytes([v[2], v[3]])
-            ^ ((u16::from(STUN_MAGIC[0]) << 8) | u16::from(STUN_MAGIC[1]));
-        let ip = match (v[1], v.len()) {
-            (0x01, l) if l >= 8 => std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                v[4] ^ STUN_MAGIC[0],
-                v[5] ^ STUN_MAGIC[1],
-                v[6] ^ STUN_MAGIC[2],
-                v[7] ^ STUN_MAGIC[3],
-            )),
-            (0x02, l) if l >= 20 => {
-                let xor_key: [u8; 16] = [
-                    0x21,
-                    0x12,
-                    0xA4,
-                    0x42,
-                    STUN_MAGIC[0],
-                    STUN_MAGIC[1],
-                    STUN_MAGIC[2],
-                    STUN_MAGIC[3],
-                    STUN_MAGIC[0],
-                    STUN_MAGIC[1],
-                    STUN_MAGIC[2],
-                    STUN_MAGIC[3],
-                    STUN_MAGIC[0],
-                    STUN_MAGIC[1],
-                    STUN_MAGIC[2],
-                    STUN_MAGIC[3],
-                ];
-                let mut o = [0u8; 16];
-                for i in 0..16 {
-                    o[i] = v[4 + i] ^ xor_key[i];
-                }
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(o))
-            }
+        let ip = match (family, ip.len()) {
+            (0x01, 4..) => IpAddr::from([o[0], o[1], o[2], o[3]]),
+            (0x02, 16..) => IpAddr::from(o),
             _ => return None,
         };
         Some(SocketAddr::new(ip, port))
@@ -615,7 +559,7 @@ pub struct TurnClient {
     pending: Vec<PendingReq>,
     /// Peer IPs with a permission installed or requested (TURN permissions
     /// are per-IP, not per-port).
-    perms_requested: HashSet<std::net::IpAddr>,
+    perms_requested: HashSet<IpAddr>,
     /// peer address → channel number (bound or optimistically being bound).
     channel_of: HashMap<SocketAddr, u16>,
     channel_peer: HashMap<u16, SocketAddr>,
@@ -1184,6 +1128,29 @@ mod tests {
         }
     }
 
+    /// RFC 5769 §2.3, the sample IPv6 response.
+    #[test]
+    fn xor_address_matches_the_rfc_vector() {
+        let trans_id = [
+            0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
+        ];
+        let addr = "[2001:db8:1234:5678:11:2233:4455:6677]:32853"
+            .parse()
+            .unwrap();
+        let value = [
+            0x00, 0x02, 0xa1, 0x47, 0x01, 0x13, 0xa9, 0xfa, 0xa5, 0xd3, 0xf1, 0x79, 0xbc, 0x25,
+            0xf4, 0xb5, 0xbe, 0xd2, 0xb9, 0xd9,
+        ];
+        assert_eq!(encode_xor_address(addr, &trans_id), value);
+        let msg = response(
+            TYPE_ALLOCATE_OK,
+            trans_id,
+            &[(ATTR_XOR_MAPPED_ADDRESS, value.to_vec())],
+        );
+        let msg = StunMsg::parse(&msg).unwrap();
+        assert_eq!(msg.xor_addr(ATTR_XOR_MAPPED_ADDRESS), Some(addr));
+    }
+
     #[test]
     fn channel_data_roundtrip() {
         let payload = vec![1u8, 2, 3, 4, 5];
@@ -1228,8 +1195,14 @@ mod tests {
             TYPE_ALLOCATE_OK,
             authed.trans_id,
             &[
-                (ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relay)),
-                (ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(mapped)),
+                (
+                    ATTR_XOR_RELAYED_ADDRESS,
+                    encode_xor_address(relay, &authed.trans_id),
+                ),
+                (
+                    ATTR_XOR_MAPPED_ADDRESS,
+                    encode_xor_address(mapped, &authed.trans_id),
+                ),
                 (ATTR_LIFETIME, 600u32.to_be_bytes().to_vec()),
             ],
         );
@@ -1362,8 +1335,14 @@ mod tests {
             TYPE_ALLOCATE_OK,
             retry.trans_id,
             &[
-                (ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relay)),
-                (ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(mapped)),
+                (
+                    ATTR_XOR_RELAYED_ADDRESS,
+                    encode_xor_address(relay, &retry.trans_id),
+                ),
+                (
+                    ATTR_XOR_MAPPED_ADDRESS,
+                    encode_xor_address(mapped, &retry.trans_id),
+                ),
                 (ATTR_LIFETIME, 600u32.to_be_bytes().to_vec()),
             ],
         );
@@ -1478,7 +1457,7 @@ mod tests {
             &[
                 (
                     ATTR_XOR_RELAYED_ADDRESS,
-                    encode_xor_address(RELAY.parse().unwrap()),
+                    encode_xor_address(RELAY.parse().unwrap(), &authed.trans_id),
                 ),
                 (ATTR_LIFETIME, 600u32.to_be_bytes().to_vec()),
             ],
