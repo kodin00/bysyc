@@ -29,6 +29,22 @@ struct SendFriendRequest {
     account_id: i64,
 }
 
+/// Whether accounts `$1` and `$2` are Friends or share a Guild: the
+/// relationship that lets one send the other key material. False for an
+/// account and itself, and for accounts that don't exist.
+pub(crate) const RELATED: &str = "($1 <> $2 AND ( \
+     EXISTS (SELECT 1 FROM friends WHERE a = LEAST($1, $2) AND b = GREATEST($1, $2)) \
+     OR EXISTS (SELECT 1 FROM guild_members x JOIN guild_members y USING (guild_id) \
+                WHERE x.account_id = $1 AND y.account_id = $2)))";
+
+pub(crate) async fn related(pg: &sqlx::PgPool, a: i64, b: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {RELATED}")))
+        .bind(a)
+        .bind(b)
+        .fetch_one(pg)
+        .await
+}
+
 /// (id, username, identity_key)
 type BriefRow = (i64, String, Option<String>);
 
@@ -290,12 +306,18 @@ async fn accept(
     Path(peer): Path<i64>,
 ) -> ApiResult<Json<FriendList>> {
     let mut tx = state.pg.begin().await?;
-    let deleted = sqlx::query("DELETE FROM friend_requests WHERE from_id = $1 AND to_id = $2")
-        .bind(peer)
-        .bind(me)
-        .execute(&mut *tx)
-        .await?;
-    if deleted.rows_affected() == 0 {
+    // Both directions: requests that crossed are settled by one acceptance,
+    // so none is left to restore the friendship after it ends.
+    let settled: Vec<i64> = sqlx::query_scalar(
+        "DELETE FROM friend_requests \
+         WHERE (from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1) \
+         RETURNING from_id",
+    )
+    .bind(peer)
+    .bind(me)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !settled.contains(&peer) {
         return Err(ApiError::invalid(
             "no pending friend request from this account",
         ));
@@ -350,6 +372,9 @@ async fn decline(
     Ok(Json(friend_list(&state, me).await?))
 }
 
+/// End a friendship. The DM stays readable for both sides; sending, typing,
+/// calling and opening attachments in it need a current friendship, which
+/// each of those checks for itself (see `messages::CAN_POST`).
 async fn remove(
     State(state): State<AppState>,
     Authed(me): Authed,
