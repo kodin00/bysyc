@@ -417,16 +417,21 @@ impl Engine {
         plaintext
     }
 
-    /// Forget everything that was set up with a peer's previous identity:
-    /// its Olm sessions, the shares owed to it, and every outbound Megolm
-    /// session it holds. Inbound sessions stay, they still open history.
-    pub fn forget_peer(&self, peer_id: i64) {
+    /// Forget everything that was set up with any identity of a peer but
+    /// `identity`: its Olm sessions, the shares owed to it, and every outbound
+    /// Megolm session it holds. Inbound sessions stay, they still open
+    /// history, and so does whatever already uses `identity`.
+    pub fn forget_peer(&self, peer_id: i64, identity: &str) {
         let mut inner = self.lock();
-        inner.olm_sessions.remove(&peer_id);
-        inner.owed.retain(|o| o.peer_id != peer_id);
+        if let Some(sessions) = inner.olm_sessions.get_mut(&peer_id) {
+            sessions.retain(|s| s.identity == identity);
+        }
+        inner
+            .owed
+            .retain(|o| o.peer_id != peer_id || o.identity == identity);
         inner
             .megolm_out
-            .retain(|_, out| !out.recipients.contains_key(&peer_id));
+            .retain(|_, out| out.recipients.get(&peer_id).is_none_or(|k| k == identity));
         inner.dirty |= dirty::OLM_SESSIONS | dirty::MEGOLM_OUT | dirty::PENDING_SHARES;
         self.persist_logged(&mut inner, "forgetting a peer");
     }
@@ -1417,7 +1422,16 @@ mod tests {
         alice.send(7, &[(BOB, &bob), (CAROL, &carol)]);
         alice.send(8, &[(CAROL, &carol)]);
         alice.deliver_owed(ALICE, 7, BOB, &bob);
-        alice.forget_peer(BOB);
+        // The mail loop is quick to use the new identity.
+        let new_bob = engine();
+        alice
+            .olm_encrypt_to(BOB, &new_bob.identity_key(), Some(&otk(&new_bob)), "x")
+            .unwrap();
+        alice.send(9, &[(BOB, &new_bob)]);
+        alice.forget_peer(BOB, &new_bob.identity_key());
+        assert!(alice.has_olm_session(BOB, &new_bob.identity_key()));
+        assert!(alice.outbound_session_id(9).is_some());
+        assert_eq!(alice.deliver_owed(ALICE, 9, BOB, &new_bob), 1);
         assert!(!alice.has_olm_session(BOB, &bob.identity_key()));
         assert_eq!(alice.outbound_session_id(7), None, "bob held it");
         assert!(alice.outbound_session_id(8).is_some(), "bob did not");

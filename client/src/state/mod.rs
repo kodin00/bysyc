@@ -661,7 +661,7 @@ pub fn accept_identity(
         (m.engine.clone(), m.net.clone(), q, job)
     };
     if let Some(engine) = engine {
-        engine.forget_peer(account_id);
+        engine.forget_peer(account_id, key);
     }
     worker::stage_crypto_job(&q, job, state, store, ctx);
     if let Some(h) = net {
