@@ -7,6 +7,7 @@ pub mod app;
 pub mod call;
 pub mod crypto;
 pub mod net;
+pub mod sharing;
 pub mod state;
 pub mod store;
 pub mod views;

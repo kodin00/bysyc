@@ -9,13 +9,16 @@
 //! - **OTKs** — `uploadable_otks(n)` returns `"{key_id}:{b64_pubkey}"`
 //!   strings for `POST /keys/otk`. Peers claim one through the server and
 //!   use it to bootstrap an Olm session while we are offline.
-//! - **Olm sessions** — one ratchet per peer (DMs + the control channel over
-//!   which Megolm session keys travel). First message from a new peer is a
-//!   prekey message; `olm_decrypt_from` transparently establishes the
-//!   inbound session from it. Multiple sessions per peer are kept and tried
-//!   newest-first.
+//! - **Olm sessions** — one ratchet per peer: the control channel over which
+//!   Megolm session keys and call signals travel. First message from a new
+//!   peer is a prekey message; `olm_decrypt_from` transparently establishes
+//!   the inbound session from it. Multiple sessions per peer are kept and
+//!   tried newest-first, but each is bound to the Identity Key it was
+//!   established with. The caller always names the *pinned* key (ADR 0009),
+//!   so a session never outlives the identity it belongs to.
 //! - **Megolm sessions** — each sender keeps one outbound session per
-//!   channel (rotated after 100 messages or one week). The session key is
+//!   channel (rotated after 100 messages or one week, and whenever somebody
+//!   who holds it is no longer a recipient). The session key is
 //!   shared pairwise as an Olm-encrypted [`Envelope::SessionShare`] through
 //!   the directed mailbox (the WhatsApp sender-key model). Receivers keep
 //!   one inbound session per (channel, sender, session_id). Per ADR 0001
@@ -32,22 +35,21 @@
 //! Sending a chat message into channel `c`:
 //!
 //! 1. `engine.uploadable_otks(n)` at login; upload the returned strings.
-//! 2. On first send: `let (session_id, ct) = engine.megolm_encrypt(c, json)`.
-//!    If the channel's outbound session was just created (or rotated), the
-//!    engine queued a [`PendingShare`].
-//! 3. `engine.share_envelopes(c, peers)` — claim an OTK per unbootstrapped
-//!    peer first; POST the returned ciphertexts to the mailbox. If a share
-//!    was queued (creation/rotation), this sends its index-0 key so peers
-//!    can read the message from step 2 too, then consumes the queue entry.
-//!    Afterwards `engine.drain_pending_shares()` should return empty;
-//!    leftovers mean a share nobody received yet — share again on restart.
-//! 4. POST `SendMessageRequest { kind: Chat, content: ct, .. }`.
+//! 2. Before every send: `engine.prepare_outbound(c, recipients)` with the
+//!    accounts that may read the channel right now and their pinned keys. It
+//!    rotates the session if anyone holding it is not on that list, and
+//!    records a session key *owed* to every recipient who lacks it.
+//! 3. For each `engine.owed_shares(c)`: claim an OTK if
+//!    `has_olm_session` is false, `wrap_share`, POST to the mailbox, and only
+//!    then `share_accepted`. Whatever fails stays owed (persisted) and is
+//!    retried later with the same key, so it hides no message.
+//! 4. `engine.megolm_encrypt(c, json)` and POST the `SendMessageRequest`.
 //!
 //! Receiving: for a `MailboxItem`, `olm_decrypt_from`; if the plaintext is
 //! an [`Envelope::SessionShare`], `megolm_import` it and ack. For a chat
-//! `MessageDto`, `megolm_decrypt(channel, sender, session_id, content)` with
-//! the newest session id known for that sender (pass `""` to try every
-//! imported session of that sender — useful right after a rotation).
+//! `MessageDto`, `megolm_decrypt(channel, sender, content)`; the result says
+//! which session and message index it came from, and [`MegolmError::NoKey`]
+//! means the key has not arrived yet.
 
 mod envelope;
 mod keys;
@@ -55,31 +57,29 @@ mod megolm;
 mod olm;
 
 pub use envelope::Envelope;
-pub use keys::KeyStore;
 #[cfg(test)]
-use keys::MemKeyStore;
-pub use megolm::PendingShare;
+pub(crate) use keys::MemKeyStore;
+pub use keys::{KeyStore, fingerprint};
+pub use olm::prekey_identity;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Context as _;
-use vodozemac::megolm::InboundGroupSession;
-use vodozemac::olm::{
-    Account, AccountPickle, OlmMessage, Session, SessionConfig as OlmSessionConfig,
-};
+use vodozemac::megolm::{DecryptionError as MegolmDecryptionError, InboundGroupSession};
+use vodozemac::olm::{Account, AccountPickle, OlmMessage, SessionConfig as OlmSessionConfig};
 
 use keys::{
     SCOPE_MEGOLM_IN, SCOPE_MEGOLM_OUT, SCOPE_OLM_ACCOUNT, SCOPE_OLM_SESSIONS, SCOPE_PENDING_SHARES,
-    STORE_SALT, derive_pickle_key,
+    STORE_SALT, derive_pickle_key, open_blob, seal_blob,
 };
 use megolm::{
-    InboundSessionRecord, OutboundSession, OutboundSessionRecord, inbound_from_session_key,
-    inbound_to_record, megolm_message_from_b64, now_ms,
+    InboundSessionRecord, OutboundSession, OutboundSessionRecord, OwedShare,
+    inbound_from_session_key, inbound_to_record, megolm_message_from_b64, now_ms,
 };
 use olm::{
-    OlmSessionRecord, olm_message_from_b64, olm_message_to_b64, parse_identity_key, parse_otk,
-    session_to_record,
+    MAX_SESSIONS_PER_PEER, MAX_UNANSWERED, OlmSessionRecord, PeerSession, olm_message_from_b64,
+    olm_message_to_b64, parse_identity_key, parse_otk, session_to_record,
 };
 
 /// Dirty-table bits for [`EngineInner::dirty`]: each operation marks exactly
@@ -94,10 +94,37 @@ mod dirty {
     pub(crate) const MEGOLM_OUT: u8 = 1 << 2;
     /// Table of pickled inbound Megolm sessions.
     pub(crate) const MEGOLM_IN: u8 = 1 << 3;
-    /// Queued Megolm session shares not yet mailed out.
+    /// Megolm session shares the Instance has not accepted yet.
     pub(crate) const PENDING_SHARES: u8 = 1 << 4;
     /// Everything — what [`Engine::new`] persists up front.
     pub(crate) const ALL: u8 = OLM_ACCOUNT | OLM_SESSIONS | MEGOLM_OUT | MEGOLM_IN | PENDING_SHARES;
+}
+
+/// One successfully decrypted Megolm message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MegolmPlain {
+    pub text: String,
+    /// Session it was encrypted with.
+    pub session_id: String,
+    /// Position in that session. A sender never uses one twice, so a second
+    /// message with the same position is a replay.
+    pub index: u32,
+}
+
+/// Why a Megolm message did not decrypt.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MegolmError {
+    /// None of the sender's sessions we hold signed this message: its key
+    /// has not reached us (yet).
+    #[error("no session key for this message yet")]
+    NoKey,
+    /// We hold the session, but only from a later message on (ADR 0001: no
+    /// history from before the join point).
+    #[error("sent before our session key starts")]
+    BeforeKey,
+    /// Damaged or malformed; no key will ever open it.
+    #[error("invalid message: {0}")]
+    Invalid(String),
 }
 
 /// The E2EE engine. Interior-mutable and thread-safe (`Send + Sync`);
@@ -113,19 +140,20 @@ pub struct Engine {
 struct EngineInner {
     account: Account,
     /// Olm sessions per peer account id, oldest first (newest tried first).
-    olm_sessions: HashMap<i64, Vec<Session>>,
+    olm_sessions: HashMap<i64, Vec<PeerSession>>,
     /// Outbound Megolm session per channel id (we are the sender).
     megolm_out: HashMap<i64, OutboundSession>,
     /// Inbound Megolm sessions per (channel, sender, session id).
     megolm_in: HashMap<(i64, i64, String), InboundGroupSession>,
-    /// Megolm session keys created/rotated but not yet mailed to peers.
-    pending_shares: Vec<PendingShare>,
+    /// Megolm session keys the Instance has not accepted for their recipient
+    /// yet, across every channel (including sessions already rotated out).
+    owed: Vec<OwedShare>,
     /// Bitset of `dirty::*` tables changed since the last successful
     /// [`Engine::persist`]. Bits survive a failed persist so the next
     /// operation retries the write.
     dirty: u8,
     /// Session id that last decrypted a message per (channel, sender), tried
-    /// first when [`Engine::megolm_decrypt`] is called without a session id.
+    /// first by [`Engine::megolm_decrypt`].
     /// An in-memory fast path only — never persisted, never authoritative;
     /// a miss simply falls back to the full session scan.
     megolm_hint: HashMap<(i64, i64), String>,
@@ -153,13 +181,14 @@ impl Engine {
             }
             None => Account::new(),
         };
+        let own_identity = account.identity_keys().curve25519.to_base64();
 
         let olm_sessions = load_vec(&*store, SCOPE_OLM_SESSIONS)
             .context("loading olm session table")?
             .map(|records: Vec<OlmSessionRecord>| {
-                let mut map: HashMap<i64, Vec<Session>> = HashMap::new();
+                let mut map: HashMap<i64, Vec<PeerSession>> = HashMap::new();
                 for record in records {
-                    match olm::session_from_record(&record, &pickle_key) {
+                    match olm::session_from_record(&record, &pickle_key, &own_identity) {
                         Ok(session) => map.entry(record.peer_id).or_default().push(session),
                         Err(e) => {
                             // One corrupt session must not brick the engine;
@@ -176,7 +205,7 @@ impl Engine {
             .context("loading megolm outbound table")?
             .map(|records: Vec<OutboundSessionRecord>| {
                 let mut map = HashMap::new();
-                for record in records {
+                for record in records.into_iter().filter(|r| r.recipients.is_some()) {
                     match record.to_live(&pickle_key) {
                         Ok(session) => {
                             map.insert(record.channel_id, session);
@@ -211,8 +240,13 @@ impl Engine {
             })
             .unwrap_or_default();
 
-        let pending_shares: Vec<PendingShare> =
-            load_vec(&*store, SCOPE_PENDING_SHARES)?.unwrap_or_default();
+        // An unreadable table is one from before shares were tracked per
+        // recipient; its sessions are not loaded either (above).
+        let owed: Vec<OwedShare> = store
+            .get(SCOPE_PENDING_SHARES)
+            .and_then(|sealed| open_blob(&pickle_key, &sealed).ok())
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default();
 
         let engine = Engine {
             store,
@@ -222,7 +256,7 @@ impl Engine {
                 olm_sessions,
                 megolm_out,
                 megolm_in,
-                pending_shares,
+                owed,
                 dirty: dirty::ALL,
                 megolm_hint: HashMap::new(),
             }),
@@ -281,33 +315,37 @@ impl Engine {
         wire
     }
 
-    /// Encrypt `plaintext` to one peer over Olm (DM content, or a Megolm
-    /// `SessionShare` traveling through the mailbox).
+    /// Whether [`Engine::olm_encrypt_to`] can reach `peer_id` under
+    /// `identity` without a freshly claimed one-time key.
+    pub fn has_olm_session(&self, peer_id: i64, identity: &str) -> bool {
+        self.lock().olm_sessions.get(&peer_id).is_some_and(|v| {
+            v.iter()
+                .any(|s| s.identity == identity && s.unanswered < MAX_UNANSWERED)
+        })
+    }
+
+    /// Encrypt `plaintext` to one peer over Olm (a `SessionShare` for the
+    /// mailbox, or a sealed call signal).
     ///
-    /// Reuses the newest existing session with the peer. Without one, a
-    /// session is created from `peer_identity` + `peer_otk` (a claimed
-    /// `"{key_id}:{b64}"` or bare b64 OTK); the first message is then a
-    /// prekey message the peer unpacks with [`Engine::olm_decrypt_from`].
-    /// vodozemac requires *some* prekey to establish a session, so a missing
-    /// OTK is an error — claim one and retry (the protocol's fallback story
-    /// is simply "peer's OTK pool is empty, try again later").
+    /// Reuses the newest session established with `identity`. Without one, a
+    /// session is created from `identity` + `otk` (a claimed
+    /// `"{key_id}:{b64}"` or bare b64 one-time key); the first message is
+    /// then a prekey message the peer unpacks with
+    /// [`Engine::olm_decrypt_from`]. vodozemac requires *some* prekey to
+    /// establish a session, so a missing OTK is an error — claim one and
+    /// retry (the protocol's fallback story is simply "peer's OTK pool is
+    /// empty, try again later").
     ///
-    /// Returns the base64 transport string for the mailbox/DM wire.
+    /// Returns the base64 transport string for the wire.
     pub fn olm_encrypt_to(
         &self,
         peer_id: i64,
-        peer_identity: &str,
-        peer_otk: Option<(String, String)>,
+        identity: &str,
+        otk: Option<&str>,
         plaintext: &str,
     ) -> anyhow::Result<String> {
         let mut inner = self.lock();
-        let message = olm_encrypt(
-            &mut inner,
-            peer_id,
-            peer_identity,
-            peer_otk.as_ref(),
-            plaintext,
-        )?;
+        let message = olm_encrypt(&mut inner, peer_id, identity, otk, plaintext)?;
         self.persist(&mut inner)
             .context("persisting olm state after encrypt")?;
         olm_message_to_b64(&message)
@@ -315,54 +353,64 @@ impl Engine {
 
     /// Decrypt a base64 Olm transport string from `peer_id`.
     ///
-    /// Tries existing sessions with the peer newest-first; a prekey message
-    /// that no session matches establishes a new inbound session (consuming
+    /// Tries the sessions established with `identity` newest-first; a prekey
+    /// message that none matches establishes a new inbound session (consuming
     /// the matching one-time key). Fails per message — callers skip on
-    /// error. The sender binding is authenticated: vodozemac rejects a
-    /// prekey message whose embedded identity key differs from
-    /// `peer_identity`.
+    /// error. The sender binding is authenticated: only sessions of
+    /// `identity` are used, and a prekey message naming any other identity is
+    /// refused.
+    ///
+    /// A ciphertext decrypts once. `commit` therefore runs with the
+    /// plaintext *before* the advanced ratchet is persisted: if the process
+    /// dies in between, a redelivered item still decrypts.
     pub fn olm_decrypt_from(
         &self,
         peer_id: i64,
-        peer_identity: &str,
+        identity: &str,
         ciphertext_b64: &str,
+        commit: impl FnOnce(&str),
     ) -> anyhow::Result<String> {
         let mut inner = self.lock();
         let message = olm_message_from_b64(ciphertext_b64)?;
-        let plaintext = olm_decrypt(&mut inner, peer_id, peer_identity, &message)?;
+        let plaintext = olm_decrypt(&mut inner, peer_id, identity, &message)?;
+        let plaintext = String::from_utf8(plaintext).context("olm plaintext is not utf-8");
+        if let Ok(text) = &plaintext {
+            commit(text);
+        }
         self.persist(&mut inner)
             .context("persisting olm state after decrypt")?;
-        String::from_utf8(plaintext).context("olm plaintext is not utf-8")
+        plaintext
+    }
+
+    /// Forget everything that was set up with a peer's previous identity:
+    /// its Olm sessions, the shares owed to it, and every outbound Megolm
+    /// session it holds. Inbound sessions stay, they still open history.
+    pub fn forget_peer(&self, peer_id: i64) {
+        let mut inner = self.lock();
+        inner.olm_sessions.remove(&peer_id);
+        inner.owed.retain(|o| o.peer_id != peer_id);
+        inner
+            .megolm_out
+            .retain(|_, out| !out.recipients.contains_key(&peer_id));
+        inner.dirty |= dirty::OLM_SESSIONS | dirty::MEGOLM_OUT | dirty::PENDING_SHARES;
+        self.persist_logged(&mut inner, "forgetting a peer");
     }
 
     /// Encrypt `plaintext` (an [`Envelope::Chat`] JSON in practice) into a
-    /// channel with our outbound Megolm session, creating or rotating the
-    /// session if needed. Returns `(session_id, base64_megolm_message)`.
-    ///
-    /// Creation and rotation each queue a [`PendingShare`]; the caller must
-    /// drain them ([`Engine::drain_pending_shares`]) and mailbox the key to
-    /// all channel peers, or nobody can decrypt.
+    /// channel with our outbound Megolm session. Returns `(session_id,
+    /// base64_megolm_message)`. An error if
+    /// [`Engine::prepare_outbound`] has not set a session up: a session
+    /// without known recipients would be readable by nobody.
     pub fn megolm_encrypt(
         &self,
         channel_id: i64,
         plaintext: &str,
     ) -> anyhow::Result<(String, String)> {
         let mut inner = self.lock();
-        let now = now_ms();
-        let needs_rotation = inner
-            .megolm_out
-            .get(&channel_id)
-            .is_none_or(|out| out.needs_rotation(now));
-        if needs_rotation {
-            let fresh = OutboundSession::new(now);
-            inner.pending_shares.push(fresh.pending_share(channel_id));
-            inner.megolm_out.insert(channel_id, fresh);
-            inner.dirty |= dirty::MEGOLM_OUT | dirty::PENDING_SHARES;
-        }
         let out = inner
             .megolm_out
             .get_mut(&channel_id)
-            .expect("outbound session was just inserted");
+            .with_context(|| format!("no outbound session prepared for channel {channel_id}"))?;
         let session_id = out.session.session_id();
         let message = out.session.encrypt(plaintext);
         out.message_count += 1;
@@ -380,7 +428,8 @@ impl Engine {
     /// so importing is join-point semantics by construction (ADR 0001: no
     /// history before the share). If an inbound for the same session id
     /// already exists, the one that can decrypt from the earlier index wins
-    /// (`compare`), so a late re-share never narrows decryptable history.
+    /// (`compare`), so a late re-share never narrows decryptable history. A
+    /// key that is not the same ratchet as the one held is refused.
     pub fn megolm_import(
         &self,
         channel_id: i64,
@@ -395,11 +444,17 @@ impl Engine {
         let key = (channel_id, sender_id, session_id.to_string());
         match inner.megolm_in.get_mut(&key) {
             Some(existing) => {
-                // `Worse` = the existing session starts at a later index
-                // than the incoming one → replace to widen history.
-                if matches!(existing.compare(&mut incoming), SessionOrdering::Worse) {
-                    inner.megolm_in.insert(key, incoming);
-                    inner.dirty |= dirty::MEGOLM_IN;
+                match existing.compare(&mut incoming) {
+                    // `Worse` = the existing session starts at a later index
+                    // than the incoming one → replace to widen history.
+                    SessionOrdering::Worse => {
+                        inner.megolm_in.insert(key, incoming);
+                        inner.dirty |= dirty::MEGOLM_IN;
+                    }
+                    SessionOrdering::Equal | SessionOrdering::Better => {}
+                    SessionOrdering::Unconnected => {
+                        anyhow::bail!("share does not match the session already held")
+                    }
                 }
             }
             None => {
@@ -411,200 +466,241 @@ impl Engine {
             .context("persisting megolm inbound after import")
     }
 
-    /// Decrypt a base64 Megolm message from `sender_id` in `channel_id`.
-    ///
-    /// `session_id` selects the imported inbound session; pass an empty
-    /// `session_id` to try every session imported from that sender (useful
-    /// around rotations, when the message may predate the newest share).
-    /// Per-message failures are returned as errors; callers skip.
+    /// Decrypt a base64 Megolm message from `sender_id` in `channel_id`,
+    /// with whichever session imported from that sender signed it (Megolm
+    /// messages do not name theirs).
     pub fn megolm_decrypt(
         &self,
         channel_id: i64,
         sender_id: i64,
-        session_id: &str,
         ciphertext_b64: &str,
-    ) -> anyhow::Result<String> {
+    ) -> Result<MegolmPlain, MegolmError> {
         let mut guard = self.lock();
         // A plain `&mut EngineInner` reborrow (instead of going through the
         // guard's Deref everywhere) lets borrowck split borrows per field, so
         // the scan below can hold `&mut` sessions while the hint updates.
         let inner = &mut *guard;
-        let message = megolm_message_from_b64(ciphertext_b64)?;
+        let message = megolm_message_from_b64(ciphertext_b64)
+            .map_err(|e| MegolmError::Invalid(e.to_string()))?;
 
-        let decrypt_one =
-            |session_id: &str, session: &mut InboundGroupSession| -> anyhow::Result<String> {
-                let decrypted = session.decrypt(&message).map_err(|e| {
-                    anyhow::anyhow!(
-                        "megolm decrypt failed (channel {channel_id}, sender {sender_id}, \
-                     session {session_id}): {e}"
-                    )
-                })?;
-                String::from_utf8(decrypted.plaintext).context("megolm plaintext is not utf-8")
-            };
-
-        if !session_id.is_empty() {
-            let key = &(channel_id, sender_id, session_id.to_string());
-            let session = inner.megolm_in.get_mut(key).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no imported megolm session {session_id} for channel {channel_id} \
-                     sender {sender_id}"
-                )
-            })?;
-            let text = decrypt_one(session_id, session)?;
-            inner
-                .megolm_hint
-                .insert((channel_id, sender_id), session_id.to_string());
-            return Ok(text);
-        }
-
-        // No session id given (the app passes "" on every message): try the
-        // sender's most recently successful session first — steady state is
-        // the same session as the previous message — then fall back to a
-        // linear scan over every session imported from that sender.
-        if let Some(hint) = inner.megolm_hint.get(&(channel_id, sender_id)).cloned() {
-            let key = (channel_id, sender_id, hint.clone());
-            let hinted = inner
-                .megolm_in
-                .get_mut(&key)
-                .and_then(|session| decrypt_one(&hint, session).ok());
-            if let Some(text) = hinted {
-                return Ok(text);
-            }
-        }
-
-        let mut candidates: Vec<(String, &mut InboundGroupSession)> = inner
+        // Steady state is the same session as the sender's previous message:
+        // try that one first, then every other session of theirs.
+        let hint = inner.megolm_hint.get(&(channel_id, sender_id)).cloned();
+        let mut candidates: Vec<(&String, &mut InboundGroupSession)> = inner
             .megolm_in
             .iter_mut()
             .filter(|((ch, sender, _), _)| *ch == channel_id && *sender == sender_id)
-            .map(|((_, _, sid), session)| (sid.clone(), session))
+            .map(|((_, _, sid), session)| (sid, session))
             .collect();
-        let mut last_err = anyhow::anyhow!(
-            "no megolm session imported for channel {channel_id} sender {sender_id}"
-        );
-        for (sid, session) in candidates.iter_mut() {
-            match decrypt_one(sid, session) {
-                Ok(text) => {
-                    inner
-                        .megolm_hint
-                        .insert((channel_id, sender_id), sid.clone());
-                    return Ok(text);
+        candidates.sort_by_key(|(sid, _)| Some(*sid) != hint.as_ref());
+
+        for (sid, session) in candidates {
+            let decrypted = match session.decrypt(&message) {
+                Ok(d) => d,
+                // Each session has its own signing key: not signed by this
+                // one means it belongs to another.
+                Err(MegolmDecryptionError::Signature(_)) => continue,
+                Err(MegolmDecryptionError::UnknownMessageIndex(..)) => {
+                    return Err(MegolmError::BeforeKey);
                 }
-                Err(e) => last_err = e,
-            }
+                Err(e) => return Err(MegolmError::Invalid(e.to_string())),
+            };
+            let text = String::from_utf8(decrypted.plaintext)
+                .map_err(|_| MegolmError::Invalid("plaintext is not utf-8".into()))?;
+            inner
+                .megolm_hint
+                .insert((channel_id, sender_id), sid.clone());
+            return Ok(MegolmPlain {
+                text,
+                session_id: sid.clone(),
+                index: decrypted.message_index,
+            });
         }
-        Err(last_err)
+        Err(MegolmError::NoKey)
     }
 
-    /// Wrap the outbound Megolm session key of `channel_id` for each peer in
-    /// `peers` as an Olm-encrypted [`Envelope::SessionShare`], creating the
-    /// outbound session (without queueing a pending share — the caller is
-    /// sharing right here) if the channel has none yet.
-    ///
-    /// If a queued [`PendingShare`] for this channel's current session is
-    /// still waiting (creation or rotation), that exact key is sent: it was
-    /// captured at index 0, before any message, so bootstrap peers can
-    /// decrypt the whole session including its first message — otherwise the
-    /// message that triggered the rotation would be unreadable to everyone.
-    /// Once at least one peer received it, the queued entry is consumed, so
-    /// a later call regenerates at the *current* ratchet index: a re-share
-    /// for a late joiner, who per ADR 0001 only ever sees history from the
-    /// join point onward. Peers that could not be reached in this call keep
-    /// no entry — retrying them re-shares from the retry point.
-    ///
-    /// Returns `(peer_id, base64_olm_ciphertext)` per peer. A peer is
-    /// *omitted* (rather than erroring the whole batch) when no session
-    /// exists with it and its OTK could not be used — the caller retries
-    /// those peers after claiming fresh keys. Do not include ourselves.
-    #[allow(clippy::type_complexity)] // (account, username, Option<(identity, signing)>) peer batch
-    pub fn share_envelopes(
+    /// Channels we currently hold an outbound Megolm session for, plus those
+    /// somebody is still owed a key of.
+    pub fn outbound_channels(&self) -> Vec<i64> {
+        let inner = self.lock();
+        let mut ids: Vec<i64> = inner
+            .megolm_out
+            .keys()
+            .copied()
+            .chain(inner.owed.iter().map(|o| o.channel_id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Id of the channel's current outbound session, if any.
+    pub fn outbound_session_id(&self, channel_id: i64) -> Option<String> {
+        self.lock()
+            .megolm_out
+            .get(&channel_id)
+            .map(|out| out.session.session_id())
+    }
+
+    /// Get the channel's outbound session ready for one more message to
+    /// `recipients` (account id, pinned Identity Key; never ourselves):
+    /// retire it if it is worn out or held by anyone not on the list, create
+    /// one if there is none, and owe its key to every recipient who lacks
+    /// it. A recipient of a fresh session is owed it from the first message;
+    /// one who is added later, from the next message on (ADR 0001).
+    pub fn prepare_outbound(
         &self,
         channel_id: i64,
-        peers: &[(i64, String, Option<(String, String)>)],
-    ) -> Vec<(i64, String)> {
-        let mut inner = self.lock();
-        use std::collections::hash_map::Entry;
-        if let Entry::Vacant(slot) = inner.megolm_out.entry(channel_id) {
-            slot.insert(OutboundSession::new(now_ms()));
-            inner.dirty |= dirty::MEGOLM_OUT;
-        }
-        let Some(out) = inner.megolm_out.get(&channel_id) else {
-            return Vec::new();
-        };
-        let current_sid = out.session.session_id();
-        let queued = inner
-            .pending_shares
-            .iter()
-            .find(|p| p.channel_id == channel_id && p.session_id == current_sid)
-            .cloned();
-        let share = queued
-            .clone()
-            .unwrap_or_else(|| out.pending_share(channel_id));
-        // The caller mails these Olm-wrapped envelopes BEFORE POSTing the
-        // chat MessageDto that triggered the share, so peers import the key
-        // before the ciphertext arrives (the sender-key ordering guarantee).
-        // The POST order is the caller's; this function only builds the
-        // envelopes.
-        let json = match (Envelope::SessionShare {
-            channel_id: share.channel_id,
-            session_id: share.session_id.clone(),
-            session_key: share.session_key.clone(),
-        })
-        .to_json()
-        {
-            Ok(json) => json,
-            Err(e) => {
-                eprintln!("bysyc crypto: serializing SessionShare envelope failed: {e}");
-                return Vec::new();
-            }
-        };
-
-        let mut out_vec = Vec::with_capacity(peers.len());
-        for (peer_id, identity, otk) in peers {
-            match olm_encrypt(&mut inner, *peer_id, identity, otk.as_ref(), &json) {
-                Ok(message) => {
-                    if let Ok(b64) = olm_message_to_b64(&message) {
-                        out_vec.push((*peer_id, b64));
-                    }
-                }
-                Err(e) => eprintln!(
-                    "bysyc crypto: sharing megolm session with peer {peer_id} failed: {e}"
-                ),
-            }
-        }
-        // The queued share was delivered to at least one peer: consume it so
-        // a later `share_envelopes` for a newcomer regenerates at the current
-        // index (join point) instead of re-sending the index-0 key. If
-        // nobody could be reached, keep it queued for a retry.
-        if !out_vec.is_empty() && queued.is_some() {
-            inner
-                .pending_shares
-                .retain(|p| !(p.channel_id == channel_id && p.session_id == current_sid));
-            inner.dirty |= dirty::PENDING_SHARES;
-        }
-        if let Err(e) = self.persist(&mut inner) {
-            eprintln!("bysyc crypto: persisting after share failed: {e}");
-        }
-        out_vec
+        recipients: &[(i64, String)],
+    ) -> anyhow::Result<()> {
+        self.reconcile_outbound(channel_id, recipients, true)
     }
 
-    /// Take the queued [`PendingShare`]s (created by session creation or
-    /// rotation in [`Engine::megolm_encrypt`], consumed by
-    /// [`Engine::share_envelopes`] once delivered). Call it *after*
-    /// `share_envelopes`: an entry left over here means a creation/rotation
-    /// share nobody has received yet (e.g. the app crashed between encrypt
-    /// and share; the queue is persisted, so on restart call
-    /// `share_envelopes` again — the still-queued entry keeps its index-0
-    /// key, hiding no message).
-    pub fn drain_pending_shares(&self) -> Vec<PendingShare> {
-        let mut inner = self.lock();
-        let drained = std::mem::take(&mut inner.pending_shares);
-        if !drained.is_empty() {
+    /// [`Engine::prepare_outbound`] without a message to send: an existing
+    /// session is retired or widened to newcomers, but none is created.
+    pub fn sync_recipients(
+        &self,
+        channel_id: i64,
+        recipients: &[(i64, String)],
+    ) -> anyhow::Result<()> {
+        self.reconcile_outbound(channel_id, recipients, false)
+    }
+
+    fn reconcile_outbound(
+        &self,
+        channel_id: i64,
+        recipients: &[(i64, String)],
+        create: bool,
+    ) -> anyhow::Result<()> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let now = now_ms();
+
+        let owed_before = inner.owed.len();
+        inner.owed.retain(|o| {
+            o.channel_id != channel_id
+                || recipients
+                    .iter()
+                    .any(|(id, key)| *id == o.peer_id && *key == o.identity)
+        });
+        if inner.owed.len() != owed_before {
             inner.dirty |= dirty::PENDING_SHARES;
         }
-        if let Err(e) = self.persist(&mut inner) {
-            eprintln!("bysyc crypto: persisting drained shares failed: {e}");
+
+        if inner
+            .megolm_out
+            .get(&channel_id)
+            .is_some_and(|out| out.needs_rotation(now) || out.has_former_recipient(recipients))
+        {
+            inner.megolm_out.remove(&channel_id);
+            inner.dirty |= dirty::MEGOLM_OUT;
         }
-        drained
+        if create && !inner.megolm_out.contains_key(&channel_id) {
+            inner
+                .megolm_out
+                .insert(channel_id, OutboundSession::new(now));
+            inner.dirty |= dirty::MEGOLM_OUT;
+        }
+        if let Some(out) = inner.megolm_out.get_mut(&channel_id) {
+            for (peer_id, identity) in recipients {
+                if out.recipients.contains_key(peer_id) {
+                    continue;
+                }
+                out.recipients.insert(*peer_id, identity.clone());
+                inner.owed.push(OwedShare {
+                    channel_id,
+                    peer_id: *peer_id,
+                    identity: identity.clone(),
+                    session_id: out.session.session_id(),
+                    session_key: out.session.session_key().to_base64(),
+                });
+                inner.dirty |= dirty::MEGOLM_OUT | dirty::PENDING_SHARES;
+            }
+        }
+        self.persist(inner)
+            .context("persisting outbound session recipients")
+    }
+
+    /// `(peer_id, identity, session_id)` of every share of `channel_id` the
+    /// Instance has not accepted yet, oldest session first.
+    pub fn owed_shares(&self, channel_id: i64) -> Vec<(i64, String, String)> {
+        self.lock()
+            .owed
+            .iter()
+            .filter(|o| o.channel_id == channel_id)
+            .map(|o| (o.peer_id, o.identity.clone(), o.session_id.clone()))
+            .collect()
+    }
+
+    /// Olm-encrypt one owed share as an [`Envelope::SessionShare`] from
+    /// account `me`, using `otk` if there is no session with the peer yet.
+    /// The share stays owed until [`Engine::share_accepted`].
+    pub fn wrap_share(
+        &self,
+        me: i64,
+        channel_id: i64,
+        peer_id: i64,
+        session_id: &str,
+        otk: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let mut inner = self.lock();
+        let share = inner
+            .owed
+            .iter()
+            .find(|o| {
+                o.channel_id == channel_id && o.peer_id == peer_id && o.session_id == session_id
+            })
+            .cloned()
+            .context("this share is no longer owed")?;
+        let json = Envelope::SessionShare {
+            channel_id,
+            session_id: share.session_id,
+            session_key: share.session_key,
+            from: Some(me),
+            to: Some(peer_id),
+        }
+        .to_json()?;
+        let message = olm_encrypt(&mut inner, peer_id, &share.identity, otk, &json)?;
+        self.persist(&mut inner)
+            .context("persisting olm state after share")?;
+        olm_message_to_b64(&message)
+    }
+
+    /// The Instance took the mailbox item for this share.
+    pub fn share_accepted(&self, channel_id: i64, peer_id: i64, session_id: &str) {
+        let mut inner = self.lock();
+        inner.owed.retain(|o| {
+            o.channel_id != channel_id || o.peer_id != peer_id || o.session_id != session_id
+        });
+        inner.dirty |= dirty::PENDING_SHARES;
+        self.persist_logged(&mut inner, "recording a delivered share");
+    }
+
+    /// The Instance will not deliver to this peer (no Friend, no co-member).
+    /// Nothing is owed any more; should they still, or again, be a recipient
+    /// when the next message is sent, they are owed the key anew.
+    pub fn share_refused(&self, channel_id: i64, peer_id: i64, session_id: &str) {
+        {
+            let mut inner = self.lock();
+            if let Some(out) = inner.megolm_out.get_mut(&channel_id)
+                && out.session.session_id() == session_id
+            {
+                out.recipients.remove(&peer_id);
+                inner.dirty |= dirty::MEGOLM_OUT;
+            }
+        }
+        self.share_accepted(channel_id, peer_id, session_id);
+    }
+
+    /// Encrypt a small secret for storage next to the pickles (a received
+    /// session key waiting to be imported).
+    pub fn seal_local(&self, plain: &str) -> anyhow::Result<Vec<u8>> {
+        seal_blob(&self.pickle_key, plain.as_bytes())
+    }
+
+    /// Open a [`Engine::seal_local`] blob.
+    pub fn open_local(&self, sealed: &[u8]) -> anyhow::Result<String> {
+        String::from_utf8(open_blob(&self.pickle_key, sealed)?).context("local blob is not utf-8")
     }
 
     /// Encrypt a file's bytes with AES-256-GCM (12-byte nonce), as C4 does
@@ -695,6 +791,14 @@ impl Engine {
             .context("persisting imported identity")
     }
 
+    /// [`Engine::persist`] where the caller has no use for the error: the
+    /// dirty bits survive, so the next operation retries the write.
+    fn persist_logged(&self, inner: &mut EngineInner, what: &str) {
+        if let Err(e) = self.persist(inner) {
+            eprintln!("bysyc crypto: persisting after {what} failed: {e}");
+        }
+    }
+
     /// Pickle exactly the state tables operations marked dirty (bitset in
     /// `inner.dirty`) into the [`KeyStore`], as one batched write — a single
     /// transaction/commit where the store supports it. Untouched tables are
@@ -749,7 +853,8 @@ impl Engine {
             writes.push((SCOPE_MEGOLM_IN, json_blob(&inb)?));
         }
         if dirty & dirty::PENDING_SHARES != 0 {
-            writes.push((SCOPE_PENDING_SHARES, json_blob(&inner.pending_shares)?));
+            let sealed = seal_blob(&self.pickle_key, &json_blob(&inner.owed)?)?;
+            writes.push((SCOPE_PENDING_SHARES, sealed));
         }
 
         let batch: Vec<(&str, &[u8])> = writes
@@ -763,32 +868,37 @@ impl Engine {
 }
 
 /// Core Olm encrypt used by [`Engine::olm_encrypt_to`] and
-/// [`Engine::share_envelopes`]; mutates `inner` (marking the session table
+/// [`Engine::wrap_share`]; mutates `inner` (marking the session table
 /// dirty) so callers must persist.
 fn olm_encrypt(
     inner: &mut EngineInner,
     peer_id: i64,
-    peer_identity: &str,
-    peer_otk: Option<&(String, String)>,
+    identity: &str,
+    otk: Option<&str>,
     plaintext: &str,
 ) -> anyhow::Result<OlmMessage> {
-    if let Some(session) = inner
+    let existing = inner
         .olm_sessions
         .get_mut(&peer_id)
-        .and_then(|v| v.last_mut())
-    {
-        let message = session
+        .and_then(|v| v.iter_mut().rev().find(|s| s.identity == identity))
+        // A session worn thin by unanswered messages is only used while no
+        // key for a new one is at hand.
+        .filter(|s| s.unanswered < MAX_UNANSWERED || otk.is_none());
+    if let Some(peer) = existing {
+        let message = peer
+            .session
             .encrypt(plaintext)
             .map_err(|e| anyhow::anyhow!("olm encrypt failed: {e}"))?;
+        peer.unanswered = peer.unanswered.saturating_add(1);
         inner.dirty |= dirty::OLM_SESSIONS;
         return Ok(message);
     }
 
     // No session yet: bootstrap one. vodozemac's 3DH requires the peer's
     // identity key AND a one-time (or fallback) key.
-    let identity = parse_identity_key(peer_identity)?;
-    let (_, one_time_key) = match peer_otk {
-        Some((_, key)) => parse_otk(key)?,
+    let their_key = parse_identity_key(identity)?;
+    let (_, one_time_key) = match otk {
+        Some(otk) => parse_otk(otk)?,
         None => anyhow::bail!(
             "no olm session with peer {peer_id} and no one-time key claimed; \
              vodozemac requires a prekey to establish a session — claim an OTK \
@@ -797,13 +907,12 @@ fn olm_encrypt(
     };
     let mut session = inner
         .account
-        .create_outbound_session(OlmSessionConfig::version_1(), identity, one_time_key)
+        .create_outbound_session(OlmSessionConfig::version_1(), their_key, one_time_key)
         .map_err(|e| anyhow::anyhow!("creating outbound olm session failed: {e}"))?;
     let message = session
         .encrypt(plaintext)
         .map_err(|e| anyhow::anyhow!("olm encrypt failed: {e}"))?;
-    inner.olm_sessions.entry(peer_id).or_default().push(session);
-    inner.dirty |= dirty::OLM_SESSIONS;
+    push_session(inner, peer_id, session, identity, 1);
     Ok(message)
 }
 
@@ -812,13 +921,26 @@ fn olm_encrypt(
 fn olm_decrypt(
     inner: &mut EngineInner,
     peer_id: i64,
-    peer_identity: &str,
+    identity: &str,
     message: &OlmMessage,
 ) -> anyhow::Result<Vec<u8>> {
+    let their_key = parse_identity_key(identity)?;
+    if let OlmMessage::PreKey(prekey) = message
+        && prekey.identity_key() != their_key
+    {
+        anyhow::bail!("prekey message from peer {peer_id} names another identity");
+    }
+
     // Existing sessions first, newest first.
     if let Some(sessions) = inner.olm_sessions.get_mut(&peer_id) {
-        for session in sessions.iter_mut().rev() {
-            if let Ok(plaintext) = session.decrypt(message) {
+        for peer in sessions
+            .iter_mut()
+            .rev()
+            .filter(|s| s.identity == identity || s.identity.is_empty())
+        {
+            if let Ok(plaintext) = peer.session.decrypt(message) {
+                peer.unanswered = 0;
+                peer.identity = identity.to_string();
                 inner.dirty |= dirty::OLM_SESSIONS;
                 return Ok(plaintext);
             }
@@ -827,23 +949,41 @@ fn olm_decrypt(
 
     // No session matched: a prekey message can still bootstrap one.
     if let OlmMessage::PreKey(prekey) = message {
-        let identity = parse_identity_key(peer_identity)?;
         let created = inner
             .account
-            .create_inbound_session(OlmSessionConfig::version_1(), identity, prekey)
+            .create_inbound_session(OlmSessionConfig::version_1(), their_key, prekey)
             .map_err(|e| {
                 anyhow::anyhow!("establishing inbound olm session from prekey message failed: {e}")
             })?;
-        let session_id = created.session.session_id();
-        let sessions = inner.olm_sessions.entry(peer_id).or_default();
-        sessions.retain(|s| s.session_id() != session_id);
-        sessions.push(created.session);
-        // The account consumed the claimed one-time key; a session was added.
-        inner.dirty |= dirty::OLM_ACCOUNT | dirty::OLM_SESSIONS;
+        push_session(inner, peer_id, created.session, identity, 0);
+        // The account consumed the claimed one-time key.
+        inner.dirty |= dirty::OLM_ACCOUNT;
         return Ok(created.plaintext);
     }
 
     anyhow::bail!("no olm session with peer {peer_id} could decrypt the message")
+}
+
+/// Add a session as the peer's newest, evicting the oldest past the cap.
+fn push_session(
+    inner: &mut EngineInner,
+    peer_id: i64,
+    session: vodozemac::olm::Session,
+    identity: &str,
+    unanswered: u32,
+) {
+    let sessions = inner.olm_sessions.entry(peer_id).or_default();
+    let id = session.session_id();
+    sessions.retain(|s| s.session.session_id() != id);
+    if sessions.len() >= MAX_SESSIONS_PER_PEER {
+        sessions.remove(0);
+    }
+    sessions.push(PeerSession {
+        session,
+        identity: identity.to_string(),
+        unanswered,
+    });
+    inner.dirty |= dirty::OLM_SESSIONS;
 }
 
 /// Load a JSON-serialized `Vec<T>` from a store scope; `Ok(None)` when the
@@ -880,6 +1020,61 @@ mod tests {
     const CAROL: i64 = 3;
     const PASS: &str = "passphrase-for-tests";
 
+    const CHAT: &str = r#"{"chat":{"text":"x","reply_to":null}}"#;
+
+    fn engine() -> Engine {
+        Engine::new(Arc::new(MemKeyStore::default()), PASS.into()).unwrap()
+    }
+
+    fn otk(engine: &Engine) -> String {
+        engine.uploadable_otks(1).pop().unwrap()
+    }
+
+    impl Engine {
+        fn open(&self, from: i64, identity: &str, ct: &str) -> anyhow::Result<String> {
+            self.olm_decrypt_from(from, identity, ct, |_| {})
+        }
+
+        /// Prepare + encrypt, the way every real send does.
+        fn send(&self, channel: i64, to: &[(i64, &Engine)]) -> (String, String) {
+            let to: Vec<_> = to.iter().map(|(id, e)| (*id, e.identity_key())).collect();
+            self.prepare_outbound(channel, &to).unwrap();
+            self.megolm_encrypt(channel, CHAT).unwrap()
+        }
+
+        /// Deliver every share owed to `peer` over the real Olm path.
+        fn deliver_owed(&self, me: i64, channel: i64, peer_id: i64, peer: &Engine) -> usize {
+            let owed = self.owed_shares(channel);
+            let mut delivered = 0;
+            for (id, identity, sid) in owed {
+                if id != peer_id {
+                    continue;
+                }
+                let otk = (!self.has_olm_session(id, &identity)).then(|| otk(peer));
+                let ct = self
+                    .wrap_share(me, channel, id, &sid, otk.as_deref())
+                    .unwrap();
+                let json = peer.open(me, &self.identity_key(), &ct).unwrap();
+                let Envelope::SessionShare {
+                    channel_id,
+                    session_id,
+                    session_key,
+                    from,
+                    to,
+                } = Envelope::from_json(&json).unwrap()
+                else {
+                    panic!("expected a SessionShare envelope, got {json}");
+                };
+                assert_eq!((from, to), (Some(me), Some(peer_id)));
+                peer.megolm_import(channel_id, me, &session_id, &session_key)
+                    .unwrap();
+                self.share_accepted(channel, id, &sid);
+                delivered += 1;
+            }
+            delivered
+        }
+    }
+
     struct World {
         alice: Engine,
         bob: Engine,
@@ -889,38 +1084,10 @@ mod tests {
     impl World {
         fn new() -> World {
             World {
-                alice: Engine::new(Arc::new(MemKeyStore::default()), PASS.into()).unwrap(),
-                bob: Engine::new(Arc::new(MemKeyStore::default()), PASS.into()).unwrap(),
-                carol: Engine::new(Arc::new(MemKeyStore::default()), PASS.into()).unwrap(),
+                alice: engine(),
+                bob: engine(),
+                carol: engine(),
             }
-        }
-
-        /// Share alice's current outbound session for `channel` with
-        /// `recipient` over the real Olm path and import it there.
-        fn share_current(&self, channel: i64, recipient: &Engine, recipient_id: i64) {
-            let key = recipient.identity_key();
-            let otk = recipient.uploadable_otks(1).pop().unwrap();
-            let (id, otk_key) = otk.split_once(':').unwrap();
-            let shared = self.alice.share_envelopes(
-                channel,
-                &[(recipient_id, key, Some((id.into(), otk_key.into())))],
-            );
-            assert_eq!(shared.len(), 1, "the recipient must be shared with");
-            let (_, ct) = &shared[0];
-            let json = recipient
-                .olm_decrypt_from(ALICE, &self.alice.identity_key(), ct)
-                .unwrap();
-            let Envelope::SessionShare {
-                channel_id,
-                session_id,
-                session_key,
-            } = Envelope::from_json(&json).unwrap()
-            else {
-                panic!("expected a SessionShare envelope, got {json}");
-            };
-            recipient
-                .megolm_import(channel_id, ALICE, &session_id, &session_key)
-                .unwrap();
         }
     }
 
@@ -946,213 +1113,305 @@ mod tests {
     /// (b) Olm: prekey bootstrap, both directions, session reuse.
     #[test]
     fn olm_prekey_roundtrip_and_reuse() {
-        let world = World::new();
-        let alice_key = world.alice.identity_key();
-        let bob_key = world.bob.identity_key();
-
-        let otk = world.bob.uploadable_otks(1).pop().unwrap();
-        let (id, key) = otk.split_once(':').unwrap();
+        let World { alice, bob, .. } = World::new();
+        let (ak, bk) = (alice.identity_key(), bob.identity_key());
+        assert!(!alice.has_olm_session(BOB, &bk));
+        assert!(alice.olm_encrypt_to(BOB, &bk, None, "no key").is_err());
 
         // Alice bootstraps with Bob's claimed OTK → prekey message.
-        let ct = world
-            .alice
-            .olm_encrypt_to(BOB, &bob_key, Some((id.into(), key.into())), "hello bob")
+        let ct = alice
+            .olm_encrypt_to(BOB, &bk, Some(&otk(&bob)), "hello bob")
             .unwrap();
-        let pt = world
-            .bob
-            .olm_decrypt_from(ALICE, &alice_key, &ct)
-            .expect("prekey message decrypts and establishes session");
-        assert_eq!(pt, "hello bob");
+        assert_eq!(prekey_identity(&ct).as_deref(), Some(ak.as_str()));
+        assert_eq!(bob.open(ALICE, &ak, &ct).unwrap(), "hello bob");
+        assert!(bob.open(ALICE, &ak, &ct).is_err(), "decrypts only once");
 
         // Bob replies over the established session (no OTK needed).
-        let reply = world
-            .bob
-            .olm_encrypt_to(ALICE, &alice_key, None, "hello alice")
-            .unwrap();
-        let pt = world.alice.olm_decrypt_from(BOB, &bob_key, &reply).unwrap();
-        assert_eq!(pt, "hello alice");
+        let reply = bob.olm_encrypt_to(ALICE, &ak, None, "hello alice").unwrap();
+        assert_eq!(alice.open(BOB, &bk, &reply).unwrap(), "hello alice");
 
         // Second alice→bob message reuses the session: still exactly one
         // session per peer on each side.
-        let ct2 = world
-            .alice
-            .olm_encrypt_to(BOB, &bob_key, None, "still me")
-            .unwrap();
-        assert_eq!(
-            world.bob.olm_decrypt_from(ALICE, &alice_key, &ct2).unwrap(),
-            "still me"
-        );
-        assert_eq!(world.alice.lock().olm_sessions[&BOB].len(), 1);
-        assert_eq!(world.bob.lock().olm_sessions[&ALICE].len(), 1);
+        assert!(alice.has_olm_session(BOB, &bk));
+        let ct2 = alice.olm_encrypt_to(BOB, &bk, None, "still me").unwrap();
+        assert_eq!(bob.open(ALICE, &ak, &ct2).unwrap(), "still me");
+        assert_eq!(alice.lock().olm_sessions[&BOB].len(), 1);
+        assert_eq!(bob.lock().olm_sessions[&ALICE].len(), 1);
 
-        // A message from an unknown third party with garbage content fails.
-        assert!(
-            world
-                .bob
-                .olm_decrypt_from(ALICE + 5, &alice_key, &ct2)
-                .is_err()
-        );
+        // A message relayed under a third party's name fails.
+        assert!(bob.open(ALICE + 5, &ak, &ct2).is_err());
     }
 
-    /// (c) Megolm: share over the real Olm path, import, encrypt 3, decrypt
-    /// all in order.
+    /// Both sides opening a session at once (glare) settles without either
+    /// of them needing another key, and either session keeps working.
+    #[test]
+    fn olm_glare_settles_on_the_sessions_already_open() {
+        let World { alice, bob, .. } = World::new();
+        let (ak, bk) = (alice.identity_key(), bob.identity_key());
+        let to_bob = alice
+            .olm_encrypt_to(BOB, &bk, Some(&otk(&bob)), "a0")
+            .unwrap();
+        let to_alice = bob
+            .olm_encrypt_to(ALICE, &ak, Some(&otk(&alice)), "b0")
+            .unwrap();
+        assert_eq!(bob.open(ALICE, &ak, &to_bob).unwrap(), "a0");
+        assert_eq!(alice.open(BOB, &bk, &to_alice).unwrap(), "b0");
+        for i in 0..20 {
+            let ct = alice.olm_encrypt_to(BOB, &bk, None, "ping").unwrap();
+            assert_eq!(bob.open(ALICE, &ak, &ct).unwrap(), "ping", "round {i}");
+            let ct = bob.olm_encrypt_to(ALICE, &ak, None, "pong").unwrap();
+            assert_eq!(alice.open(BOB, &bk, &ct).unwrap(), "pong", "round {i}");
+        }
+        assert_eq!(alice.lock().olm_sessions[&BOB].len(), 2);
+        assert_eq!(bob.lock().olm_sessions[&ALICE].len(), 2);
+    }
+
+    /// Lost and reordered messages are tolerated; a session that ran up a
+    /// long unanswered streak is replaced before vodozemac's gap limit makes
+    /// it undecryptable for the peer.
+    #[test]
+    fn olm_tolerates_loss_and_retires_unanswered_sessions() {
+        let World { alice, bob, .. } = World::new();
+        let (ak, bk) = (alice.identity_key(), bob.identity_key());
+        let first = alice
+            .olm_encrypt_to(BOB, &bk, Some(&otk(&bob)), "m0")
+            .unwrap();
+        let mut sent: Vec<String> = (1..=30)
+            .map(|i| {
+                alice
+                    .olm_encrypt_to(BOB, &bk, None, &format!("m{i}"))
+                    .unwrap()
+            })
+            .collect();
+        // Newest first, and one in the middle never arrives.
+        sent.remove(14);
+        for ct in sent.iter().rev() {
+            assert!(bob.open(ALICE, &ak, ct).is_ok());
+        }
+        assert_eq!(bob.open(ALICE, &ak, &first).unwrap(), "m0");
+
+        while alice.has_olm_session(BOB, &bk) {
+            alice.olm_encrypt_to(BOB, &bk, None, "lost").unwrap();
+        }
+        // Without a key at hand the old session is still better than none.
+        let ct = alice.olm_encrypt_to(BOB, &bk, None, "late").unwrap();
+        assert_eq!(bob.open(ALICE, &ak, &ct).unwrap(), "late");
+        // With one, a new session takes over.
+        let ct = alice
+            .olm_encrypt_to(BOB, &bk, Some(&otk(&bob)), "fresh")
+            .unwrap();
+        assert!(alice.has_olm_session(BOB, &bk));
+        assert_eq!(alice.lock().olm_sessions[&BOB].len(), 2);
+        assert_eq!(bob.open(ALICE, &ak, &ct).unwrap(), "fresh");
+    }
+
+    /// A session only ever serves the identity it was established with.
+    #[test]
+    fn olm_session_is_bound_to_its_identity() {
+        let World { alice, bob, carol } = World::new();
+        let (ak, bk) = (alice.identity_key(), bob.identity_key());
+        let ct = alice
+            .olm_encrypt_to(BOB, &bk, Some(&otk(&bob)), "hi")
+            .unwrap();
+        bob.open(ALICE, &ak, &ct).unwrap();
+        let answer = bob.olm_encrypt_to(ALICE, &ak, None, "yo").unwrap();
+
+        // Account BOB now has carol's engine behind it (a reinstall): the
+        // old session is not used for the new identity...
+        let new_key = carol.identity_key();
+        assert!(!alice.has_olm_session(BOB, &new_key));
+        assert!(alice.olm_encrypt_to(BOB, &new_key, None, "x").is_err());
+        // ...nor does it vouch for the old device under the new one.
+        assert!(alice.open(BOB, &new_key, &answer).is_err());
+
+        // A prekey message must name exactly the expected identity.
+        let from_new = carol
+            .olm_encrypt_to(ALICE, &ak, Some(&otk(&alice)), "it is me")
+            .unwrap();
+        assert!(alice.open(BOB, &bk, &from_new).is_err());
+        assert_eq!(alice.open(BOB, &new_key, &from_new).unwrap(), "it is me");
+        // And the new identity is reachable from here on.
+        let ct = alice.olm_encrypt_to(BOB, &new_key, None, "ok").unwrap();
+        assert_eq!(carol.open(ALICE, &ak, &ct).unwrap(), "ok");
+    }
+
+    /// (c) Megolm: share over the real Olm path, import, decrypt in order;
+    /// a late joiner reads from its join point on.
     #[test]
     fn megolm_share_import_and_ordered_decrypt() {
-        let world = World::new();
-        let alice_key = world.alice.identity_key();
-        let bob_key = world.bob.identity_key();
+        let World { alice, bob, carol } = World::new();
         const CHANNEL: i64 = 7;
-
-        // First send creates the outbound session and queues exactly one
-        // pending share for the channel.
-        let (sid0, ct0) = world
-            .alice
-            .megolm_encrypt(CHANNEL, r#"{"chat":{"text":"warmup","reply_to":null}}"#)
-            .unwrap();
-
-        // Full C3 flow (documented order — share, then drain): wrap the
-        // queued share for bob via share_envelopes (uses bob's OTK since
-        // there is no session yet), bob decrypts over Olm, imports.
-        let otk = world.bob.uploadable_otks(1).pop().unwrap();
-        let (otk_id, otk_key) = otk.split_once(':').unwrap();
-        let shared = world.alice.share_envelopes(
-            CHANNEL,
-            &[(BOB, bob_key.clone(), Some((otk_id.into(), otk_key.into())))],
-        );
-        assert_eq!(shared.len(), 1, "the one peer must be shared with");
-        let (peer, share_ct) = &shared[0];
-        assert_eq!(*peer, BOB);
-        let json = world
-            .bob
-            .olm_decrypt_from(ALICE, &alice_key, share_ct)
-            .unwrap();
-        let envelope = Envelope::from_json(&json).unwrap();
-        let Envelope::SessionShare {
-            channel_id,
-            session_id,
-            session_key,
-        } = envelope
-        else {
-            panic!("expected a SessionShare envelope, got {json}");
-        };
-        assert_eq!(channel_id, CHANNEL);
-        assert_eq!(session_id, sid0);
-        world
-            .bob
-            .megolm_import(CHANNEL, ALICE, &session_id, &session_key)
-            .expect("import validates id against key");
-
-        // The warmup message (sent before the share reached bob in this
-        // test) still decrypts: share_envelopes sends the *queued* share,
-        // captured at creation (index 0), not a regenerated current-index
-        // key. First-time receivers get the whole session.
-        let got = world
-            .bob
-            .megolm_decrypt(CHANNEL, ALICE, &sid0, &ct0)
-            .unwrap();
-        assert!(got.contains("warmup"));
-        // The delivered share consumed the queue entry.
         assert!(
-            world.alice.drain_pending_shares().is_empty(),
-            "share_envelopes consumes the queued share once delivered"
+            alice.megolm_encrypt(CHANNEL, CHAT).is_err(),
+            "nothing is encrypted before its recipients are known"
         );
 
-        // Three ordered Chat envelopes.
-        let texts = ["one", "two", "three"];
-        for text in texts {
-            let chat = Envelope::Chat {
-                text: text.into(),
-                reply_to: None,
+        let (sid0, ct0) = alice.send(CHANNEL, &[(BOB, &bob)]);
+        assert_eq!(
+            bob.megolm_decrypt(CHANNEL, ALICE, &ct0),
+            Err(MegolmError::NoKey)
+        );
+        // The share goes out after the message here and still opens it.
+        assert_eq!(alice.deliver_owed(ALICE, CHANNEL, BOB, &bob), 1);
+        assert!(alice.owed_shares(CHANNEL).is_empty());
+        assert_eq!(
+            bob.megolm_decrypt(CHANNEL, ALICE, &ct0).unwrap(),
+            MegolmPlain {
+                text: CHAT.into(),
+                session_id: sid0.clone(),
+                index: 0,
             }
-            .to_json()
-            .unwrap();
-            let (sid, ct) = world.alice.megolm_encrypt(CHANNEL, &chat).unwrap();
+        );
+        for index in 1..=3 {
+            let (sid, ct) = alice.send(CHANNEL, &[(BOB, &bob)]);
             assert_eq!(sid, sid0, "no rotation under the message cap");
             assert_eq!(
-                world.bob.megolm_decrypt(CHANNEL, ALICE, &sid, &ct).unwrap(),
-                chat
+                bob.megolm_decrypt(CHANNEL, ALICE, &ct).unwrap().index,
+                index
             );
         }
+        assert!(alice.owed_shares(CHANNEL).is_empty(), "shared exactly once");
 
-        // Empty session id tries all of the sender's sessions in the channel.
-        let chat = Envelope::Chat {
-            text: "anon".into(),
-            reply_to: Some(9),
-        }
-        .to_json()
-        .unwrap();
-        let (_, ct) = world.alice.megolm_encrypt(CHANNEL, &chat).unwrap();
+        // Another channel's session is separate.
+        let (_, other) = alice.send(CHANNEL + 1, &[(BOB, &bob)]);
         assert_eq!(
-            world.bob.megolm_decrypt(CHANNEL, ALICE, "", &ct).unwrap(),
-            chat
+            bob.megolm_decrypt(CHANNEL + 1, ALICE, &other),
+            Err(MegolmError::NoKey)
         );
 
-        // Bob cannot decrypt alice's session in a channel he never imported.
-        let (_, ct_other) = world.alice.megolm_encrypt(CHANNEL + 1, &chat).unwrap();
+        // Late joiner (ADR 0001): owed the current session from here on,
+        // even if delivery only succeeds after more messages went out.
+        let carol_key = carol.identity_key();
+        alice
+            .sync_recipients(
+                CHANNEL,
+                &[(BOB, bob.identity_key()), (CAROL, carol_key.clone())],
+            )
+            .unwrap();
+        let (sid, ct_joined) = alice.send(CHANNEL, &[(BOB, &bob), (CAROL, &carol)]);
+        assert_eq!(sid, sid0, "a newcomer does not rotate the session");
+        assert_eq!(alice.deliver_owed(ALICE, CHANNEL, CAROL, &carol), 1);
+        assert_eq!(
+            carol.megolm_decrypt(CHANNEL, ALICE, &ct0),
+            Err(MegolmError::BeforeKey),
+            "no history from before the join point"
+        );
+        assert!(carol.megolm_decrypt(CHANNEL, ALICE, &ct_joined).is_ok());
+
+        assert!(matches!(
+            bob.megolm_decrypt(CHANNEL, ALICE, "not megolm"),
+            Err(MegolmError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_refused_share_is_owed_again_only_with_the_next_message() {
+        let w = World::new();
+        let (_, _) = w.alice.send(7, &[(BOB, &w.bob)]);
+        let sid = w.alice.outbound_session_id(7).unwrap();
+        assert_eq!(w.alice.owed_shares(7).len(), 1);
+        w.alice.share_refused(7, BOB, &sid);
+        assert!(w.alice.owed_shares(7).is_empty());
+        w.alice.send(7, &[(BOB, &w.bob)]);
+        assert_eq!(w.alice.outbound_session_id(7), Some(sid));
+        assert_eq!(w.alice.owed_shares(7).len(), 1);
+    }
+
+    /// Whoever holds the session but is no longer a recipient cannot read
+    /// the next message; the others can, and nobody loses what they are owed.
+    #[test]
+    fn leaving_or_changed_recipient_rotates_before_the_next_message() {
+        let World { alice, bob, carol } = World::new();
+        const CH: i64 = 7;
+        let (sid0, ct0) = alice.send(CH, &[(BOB, &bob), (CAROL, &carol)]);
+        // Only carol got her share so far.
+        alice.deliver_owed(ALICE, CH, CAROL, &carol);
+
+        let (sid1, ct1) = alice.send(CH, &[(BOB, &bob)]);
+        assert_ne!(sid0, sid1);
+        assert_eq!(
+            alice.deliver_owed(ALICE, CH, CAROL, &carol),
+            0,
+            "a former recipient is owed nothing"
+        );
+        assert_eq!(
+            carol.megolm_decrypt(CH, ALICE, &ct1),
+            Err(MegolmError::NoKey)
+        );
+        // Bob is still owed the retired session as well as the new one.
+        assert_eq!(alice.deliver_owed(ALICE, CH, BOB, &bob), 2);
+        assert!(bob.megolm_decrypt(CH, ALICE, &ct0).is_ok());
+        assert!(bob.megolm_decrypt(CH, ALICE, &ct1).is_ok());
+
+        // Bob reinstalls: same account, new identity.
+        let bob2 = engine();
+        let (sid2, ct2) = alice.send(CH, &[(BOB, &bob2)]);
+        assert_ne!(sid1, sid2);
+        assert_eq!(bob.megolm_decrypt(CH, ALICE, &ct2), Err(MegolmError::NoKey));
+        alice.deliver_owed(ALICE, CH, BOB, &bob2);
+        assert!(bob2.megolm_decrypt(CH, ALICE, &ct2).is_ok());
+
+        // Without a message to send, a leave only retires the session.
+        alice.sync_recipients(CH, &[]).unwrap();
+        assert_eq!(alice.outbound_session_id(CH), None);
+    }
+
+    /// `forget_peer` recovers from a changed identity in both directions.
+    #[test]
+    fn forgetting_a_peer_drops_everything_bound_to_it() {
+        let World { alice, bob, carol } = World::new();
+        alice.send(7, &[(BOB, &bob), (CAROL, &carol)]);
+        alice.send(8, &[(CAROL, &carol)]);
+        alice.deliver_owed(ALICE, 7, BOB, &bob);
+        alice.forget_peer(BOB);
+        assert!(!alice.has_olm_session(BOB, &bob.identity_key()));
+        assert_eq!(alice.outbound_session_id(7), None, "bob held it");
+        assert!(alice.outbound_session_id(8).is_some(), "bob did not");
+        assert_eq!(
+            alice.owed_shares(7).len(),
+            1,
+            "carol is still owed what was sent"
+        );
+        // Still true after a restart is covered by the persistence test.
+    }
+
+    /// An import can widen a session but never swap it for another one.
+    #[test]
+    fn import_never_replaces_a_session_with_a_worse_or_foreign_one() {
+        let World { alice, bob, .. } = World::new();
+        const CH: i64 = 7;
+        let to = [(BOB, bob.identity_key())];
+        alice.prepare_outbound(CH, &to).unwrap();
+        let share = |e: &Engine| e.lock().owed.last().unwrap().clone();
+        let at0 = share(&alice);
+        let (_, ct0) = alice.megolm_encrypt(CH, CHAT).unwrap();
+        // The same session exported one message later.
+        let at1 = {
+            let inner = alice.lock();
+            let key = inner.megolm_out[&CH].session.session_key();
+            key.to_base64()
+        };
+        bob.megolm_import(CH, ALICE, &at0.session_id, &at1).unwrap();
+        assert_eq!(
+            bob.megolm_decrypt(CH, ALICE, &ct0),
+            Err(MegolmError::BeforeKey)
+        );
+        bob.megolm_import(CH, ALICE, &at0.session_id, &at0.session_key)
+            .unwrap();
+        assert!(bob.megolm_decrypt(CH, ALICE, &ct0).is_ok());
+        bob.megolm_import(CH, ALICE, &at0.session_id, &at1).unwrap();
         assert!(
-            world
-                .bob
-                .megolm_decrypt(CHANNEL + 1, ALICE, &sid0, &ct_other)
+            bob.megolm_decrypt(CH, ALICE, &ct0).is_ok(),
+            "a later export must not narrow what we can read"
+        );
+        // A key for a different session under this id is refused outright.
+        let other = engine();
+        other.prepare_outbound(CH, &to).unwrap();
+        assert!(
+            bob.megolm_import(CH, ALICE, &at0.session_id, &share(&other).session_key)
                 .is_err()
         );
-
-        // Late joiner (ADR 0001): carol receives a share mid-stream. The key
-        // is exported at the sender's current ratchet index, so history
-        // before the join point stays unreadable while new messages decrypt.
-        let carol_key = world.carol.identity_key();
-        let carol_otk = world.carol.uploadable_otks(1).pop().unwrap();
-        let (carol_otk_id, carol_otk_key) = carol_otk.split_once(':').unwrap();
-        let shared = world.alice.share_envelopes(
-            CHANNEL,
-            &[(
-                CAROL,
-                carol_key,
-                Some((carol_otk_id.into(), carol_otk_key.into())),
-            )],
-        );
-        assert_eq!(shared.len(), 1, "the late joiner must be shared with");
-        let (_, carol_share_ct) = &shared[0];
-        let json = world
-            .carol
-            .olm_decrypt_from(ALICE, &alice_key, carol_share_ct)
-            .unwrap();
-        let Envelope::SessionShare {
-            session_id,
-            session_key,
-            ..
-        } = Envelope::from_json(&json).unwrap()
-        else {
-            panic!("expected a SessionShare envelope, got {json}");
-        };
-        assert_eq!(session_id, sid0);
-        world
-            .carol
-            .megolm_import(CHANNEL, ALICE, &session_id, &session_key)
-            .expect("mid-stream import validates");
-        // Pre-join history is beyond carol's first known message index.
-        assert!(
-            world
-                .carol
-                .megolm_decrypt(CHANNEL, ALICE, &sid0, &ct0)
-                .is_err(),
-            "late joiner must not read pre-join history"
-        );
-        // Messages from the join point onward decrypt.
-        let chat = Envelope::Chat {
-            text: "welcome carol".into(),
-            reply_to: None,
-        }
-        .to_json()
-        .unwrap();
-        let (sid, ct) = world.alice.megolm_encrypt(CHANNEL, &chat).unwrap();
-        assert_eq!(sid, sid0, "still no rotation under the cap");
-        assert_eq!(
-            world
-                .carol
-                .megolm_decrypt(CHANNEL, ALICE, &sid, &ct)
-                .unwrap(),
-            chat
-        );
+        assert!(bob.megolm_decrypt(CH, ALICE, &ct0).is_ok());
     }
 
     /// (e) Pickle persistence: rebuild engines from the same store and keep
@@ -1161,125 +1420,132 @@ mod tests {
     fn pickle_persistence_across_restart() {
         let alice_store = Arc::new(MemKeyStore::default());
         let bob_store = Arc::new(MemKeyStore::default());
-        let alice_key;
-        let bob_key;
-        let (sid, first_ct);
-
+        let (alice_key, bob_key, sid, first_ct);
         {
             let alice = Engine::new(alice_store.clone(), PASS.into()).unwrap();
             let bob = Engine::new(bob_store.clone(), PASS.into()).unwrap();
             alice_key = alice.identity_key();
             bob_key = bob.identity_key();
-
-            // Olm both ways.
-            let otk = bob.uploadable_otks(1).pop().unwrap();
-            let (id, key) = otk.split_once(':').unwrap();
             let ct = alice
-                .olm_encrypt_to(
-                    BOB,
-                    &bob_key,
-                    Some((id.into(), key.into())),
-                    "before restart",
-                )
+                .olm_encrypt_to(BOB, &bob_key, Some(&otk(&bob)), "before restart")
                 .unwrap();
-            assert_eq!(
-                bob.olm_decrypt_from(ALICE, &alice_key, &ct).unwrap(),
-                "before restart"
-            );
-            let reply = bob
-                .olm_encrypt_to(ALICE, &alice_key, None, "bob before")
-                .unwrap();
-            assert_eq!(
-                alice.olm_decrypt_from(BOB, &bob_key, &reply).unwrap(),
-                "bob before"
-            );
-
-            // Megolm session for channel 7, shared to bob.
-            let (s, ct) = alice
-                .megolm_encrypt(7, r#"{"chat":{"text":"pre","reply_to":null}}"#)
-                .unwrap();
-            sid = s;
-            let share = alice.drain_pending_shares().pop().unwrap();
-            bob.megolm_import(7, ALICE, &share.session_id, &share.session_key)
-                .unwrap();
-            first_ct = ct;
+            assert_eq!(bob.open(ALICE, &alice_key, &ct).unwrap(), "before restart");
+            // Sent, but the share never made it out.
+            (sid, first_ct) = alice.send(7, &[(BOB, &bob)]);
         }
 
-        // Rebuild alice from the same store + passphrase.
         let alice = Engine::new(alice_store.clone(), PASS.into()).unwrap();
         let bob = Engine::new(bob_store, PASS.into()).unwrap();
         assert_eq!(alice.identity_key(), alice_key, "identity survives restart");
 
-        // Olm state survived: bob's new message decrypts on the restarted
-        // engine without any new handshake.
+        // Olm state survived: no new handshake needed in either direction.
+        assert!(bob.has_olm_session(ALICE, &alice_key));
         let reply = bob
             .olm_encrypt_to(ALICE, &alice_key, None, "bob after")
             .unwrap();
-        assert_eq!(
-            alice.olm_decrypt_from(BOB, &bob_key, &reply).unwrap(),
-            "bob after"
-        );
-        let more = alice
-            .olm_encrypt_to(BOB, &bob_key, None, "alice after")
-            .unwrap();
-        assert_eq!(
-            bob.olm_decrypt_from(ALICE, &alice_key, &more).unwrap(),
-            "alice after"
-        );
+        assert_eq!(alice.open(BOB, &bob_key, &reply).unwrap(), "bob after");
 
-        // Megolm outbound survived: same session id continues, bob still
-        // decrypts — including the pre-restart message.
-        assert!(
-            bob.megolm_decrypt(7, ALICE, &sid, &first_ct)
-                .unwrap()
-                .contains("pre")
-        );
-        let chat = Envelope::Chat {
-            text: "post".into(),
-            reply_to: None,
-        }
-        .to_json()
-        .unwrap();
-        let (sid2, ct) = alice.megolm_encrypt(7, &chat).unwrap();
+        // The owed share survived too, still from the first message on.
+        assert_eq!(alice.outbound_channels(), vec![7]);
+        assert_eq!(alice.deliver_owed(ALICE, 7, BOB, &bob), 1);
+        assert!(bob.megolm_decrypt(7, ALICE, &first_ct).is_ok());
+        let (sid2, ct) = alice.send(7, &[(BOB, &bob)]);
         assert_eq!(sid2, sid, "outbound continues the same megolm session");
-        assert_eq!(bob.megolm_decrypt(7, ALICE, &sid, &ct).unwrap(), chat);
+        assert!(bob.megolm_decrypt(7, ALICE, &ct).is_ok());
+
+        // Session keys do not sit in the store in the clear.
+        let blob = alice_store.get(SCOPE_PENDING_SHARES).unwrap();
+        assert!(!String::from_utf8_lossy(&blob).contains("session_key"));
 
         // A wrong passphrase must not silently mint a new identity.
-        let fresh_store = Arc::new(MemKeyStore::default());
-        Engine::new(fresh_store.clone(), PASS.into()).unwrap();
-        let err = Engine::new(fresh_store, "wrong passphrase".into());
+        let err = Engine::new(alice_store, "wrong passphrase".into());
         assert!(err.is_err(), "wrong passphrase must fail loudly");
     }
 
-    /// Rotation: 100 messages then a new session id plus a fresh pending
-    /// share.
+    /// The commit hook sees the plaintext before the ratchet is persisted,
+    /// so a crash between the two leaves the item decryptable.
+    #[test]
+    fn olm_commit_runs_before_the_ratchet_is_persisted() {
+        let alice = engine();
+        let store = Arc::new(MemKeyStore::default());
+        let bob = Engine::new(store.clone(), PASS.into()).unwrap();
+        let ak = alice.identity_key();
+        let ct = alice
+            .olm_encrypt_to(BOB, &bob.identity_key(), Some(&otk(&bob)), "share")
+            .unwrap();
+        let snapshot = MemKeyStore::default();
+        bob.olm_decrypt_from(ALICE, &ak, &ct, |text| {
+            assert_eq!(text, "share");
+            for scope in [SCOPE_OLM_ACCOUNT, SCOPE_OLM_SESSIONS] {
+                snapshot.put(scope, &store.get(scope).unwrap());
+            }
+        })
+        .unwrap();
+        // "Restart" from what was on disk while the hook ran.
+        let bob = Engine::new(Arc::new(snapshot), PASS.into()).unwrap();
+        assert_eq!(bob.open(ALICE, &ak, &ct).unwrap(), "share");
+    }
+
+    /// State written before recipients and identities were tracked: the
+    /// outbound Megolm session and the Olm session we opened are not trusted
+    /// to reach the right people any more; what the peer opened still works.
+    #[test]
+    fn untracked_sessions_from_older_versions_are_not_reused() {
+        let World { alice, bob, .. } = World::new();
+        let (ak, bk) = (alice.identity_key(), bob.identity_key());
+        let ct = alice
+            .olm_encrypt_to(BOB, &bk, Some(&otk(&bob)), "hi")
+            .unwrap();
+        bob.open(ALICE, &ak, &ct).unwrap();
+        bob.send(7, &[(ALICE, &alice)]);
+        alice.send(7, &[(BOB, &bob)]);
+
+        let downgrade = |e: &Engine| {
+            for (scope, field) in [
+                (SCOPE_OLM_SESSIONS, "identity"),
+                (SCOPE_MEGOLM_OUT, "recipients"),
+            ] {
+                let blob = e.store.get(scope).unwrap();
+                let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&blob).unwrap();
+                for row in &mut rows {
+                    row.as_object_mut().unwrap().remove(field);
+                }
+                e.store.put(scope, &serde_json::to_vec(&rows).unwrap());
+            }
+            e.store.put(SCOPE_PENDING_SHARES, b"[]");
+            Engine::new(e.store.clone(), PASS.into()).unwrap()
+        };
+        let alice = downgrade(&alice);
+        assert!(!alice.has_olm_session(BOB, &bk));
+        assert_eq!(alice.outbound_session_id(7), None);
+        let bob = downgrade(&bob);
+        assert!(bob.has_olm_session(ALICE, &ak), "alice opened this one");
+        assert_eq!(bob.outbound_session_id(7), None);
+        // Bob goes on using it, which tells alice whose it is.
+        let ct = bob.olm_encrypt_to(ALICE, &ak, None, "still here").unwrap();
+        assert_eq!(alice.open(BOB, &bk, &ct).unwrap(), "still here");
+        assert!(alice.has_olm_session(BOB, &bk));
+        // The next send reaches everybody again.
+        alice.send(7, &[(BOB, &bob)]);
+        assert_eq!(alice.deliver_owed(ALICE, 7, BOB, &bob), 1);
+    }
+
+    /// Rotation: 100 messages then a new session id, owed to everyone.
     #[test]
     fn megolm_rotation_after_100_messages() {
-        let alice = Engine::new(Arc::new(MemKeyStore::default()), PASS.into()).unwrap();
-        let chat = r#"{"chat":{"text":"x","reply_to":null}}"#;
-        let (sid_first, _) = alice.megolm_encrypt(7, chat).unwrap();
-        assert_eq!(
-            alice.drain_pending_shares().len(),
-            1,
-            "creation queues a share"
-        );
+        let World { alice, bob, .. } = World::new();
+        let (first, _) = alice.send(7, &[(BOB, &bob)]);
+        assert_eq!(alice.deliver_owed(ALICE, 7, BOB, &bob), 1);
         for _ in 1..100 {
-            alice.megolm_encrypt(7, chat).unwrap();
+            assert_eq!(alice.send(7, &[(BOB, &bob)]).0, first);
         }
-        assert!(alice.drain_pending_shares().is_empty(), "no rotation yet");
-
-        // Message 101 rotates: the brand-new session's share is queued (the
-        // first session's share was already drained above).
-        let (sid_second, _) = alice.megolm_encrypt(7, chat).unwrap();
-        assert_ne!(sid_first, sid_second);
-        let pending = alice.drain_pending_shares();
+        assert!(alice.owed_shares(7).is_empty(), "no rotation yet");
+        let (second, _) = alice.send(7, &[(BOB, &bob)]);
+        assert_ne!(first, second);
         assert_eq!(
-            pending.len(),
-            1,
-            "only the new session's share: {pending:?}"
+            alice.owed_shares(7),
+            vec![(BOB, bob.identity_key(), second)]
         );
-        assert_eq!(pending[0].session_id, sid_second);
-        assert_eq!(pending[0].channel_id, 7);
     }
 
     /// (dirty) persist rewrites only the tables an operation touched: an olm
@@ -1288,6 +1554,7 @@ mod tests {
     /// (the inbound ratchet position is a cache, not durable state).
     #[test]
     fn persist_writes_only_dirty_tables() {
+        #[derive(Default)]
         struct Recording {
             mem: MemKeyStore,
             writes: Mutex<Vec<String>>,
@@ -1305,14 +1572,8 @@ mod tests {
             }
         }
 
-        let alice_store = Arc::new(Recording {
-            mem: MemKeyStore::default(),
-            writes: Mutex::new(Vec::new()),
-        });
-        let bob_store = Arc::new(Recording {
-            mem: MemKeyStore::default(),
-            writes: Mutex::new(Vec::new()),
-        });
+        let alice_store = Arc::new(Recording::default());
+        let bob_store = Arc::new(Recording::default());
         let wrote = |store: &Arc<Recording>| std::mem::take(&mut *store.writes.lock().unwrap());
 
         let alice = Engine::new(alice_store.clone(), PASS.into()).unwrap();
@@ -1328,115 +1589,70 @@ mod tests {
                 "pending_shares"
             ]
         );
-
-        let alice_key = alice.identity_key();
-        let bob_key = bob.identity_key();
+        wrote(&bob_store);
+        let (ak, bk) = (alice.identity_key(), bob.identity_key());
 
         // OTK generation touches only the account.
-        wrote(&alice_store);
-        wrote(&bob_store);
-        let otk = bob.uploadable_otks(1).pop().unwrap();
-        let (id, key) = otk.split_once(':').unwrap();
+        let key = otk(&bob);
         assert_eq!(wrote(&bob_store), ["olm_account"]);
-        assert!(wrote(&alice_store).is_empty());
 
         // Olm bootstrap encrypt touches only the session table (creating an
         // outbound session does not consume any of our own keys).
-        let ct = alice
-            .olm_encrypt_to(BOB, &bob_key, Some((id.into(), key.into())), "hi")
-            .unwrap();
+        let ct = alice.olm_encrypt_to(BOB, &bk, Some(&key), "hi").unwrap();
         assert_eq!(wrote(&alice_store), ["olm_sessions"]);
 
         // Prekey decrypt consumes an account OTK and stores the new session.
-        assert_eq!(bob.olm_decrypt_from(ALICE, &alice_key, &ct).unwrap(), "hi");
+        assert_eq!(bob.open(ALICE, &ak, &ct).unwrap(), "hi");
         assert_eq!(wrote(&bob_store), ["olm_account", "olm_sessions"]);
 
         // Steady-state olm: one session-table write per direction.
-        let reply = bob.olm_encrypt_to(ALICE, &alice_key, None, "yo").unwrap();
+        let reply = bob.olm_encrypt_to(ALICE, &ak, None, "yo").unwrap();
         assert_eq!(wrote(&bob_store), ["olm_sessions"]);
-        assert!(alice.olm_decrypt_from(BOB, &bob_key, &reply).is_ok());
+        assert!(alice.open(BOB, &bk, &reply).is_ok());
         assert_eq!(wrote(&alice_store), ["olm_sessions"]);
 
-        // Megolm creation writes the outbound table plus the queued share.
-        wrote(&alice_store);
-        let (sid, ct0) = alice
-            .megolm_encrypt(7, r#"{"chat":{"text":"m","reply_to":null}}"#)
-            .unwrap();
+        // A new outbound session writes its table plus the owed share.
+        let to = [(BOB, bk.clone())];
+        alice.prepare_outbound(7, &to).unwrap();
         assert_eq!(wrote(&alice_store), ["megolm_out", "pending_shares"]);
 
-        // Steady-state megolm encrypt: exactly one table.
-        let (_, ct1) = alice
-            .megolm_encrypt(7, r#"{"chat":{"text":"m2","reply_to":null}}"#)
-            .unwrap();
+        // Steady state: preparing writes nothing, encrypting one table.
+        alice.prepare_outbound(7, &to).unwrap();
+        assert!(wrote(&alice_store).is_empty());
+        let (_, ct) = alice.megolm_encrypt(7, CHAT).unwrap();
         assert_eq!(wrote(&alice_store), ["megolm_out"]);
 
-        // Import and decrypt on bob: one table for the import, nothing for
-        // either decrypt.
-        let share = alice.drain_pending_shares().pop().unwrap();
-        assert_eq!(wrote(&alice_store), ["pending_shares"]);
-        bob.megolm_import(7, ALICE, &share.session_id, &share.session_key)
-            .unwrap();
-        assert_eq!(wrote(&bob_store), ["megolm_in"]);
-        wrote(&bob_store);
-        assert!(
-            bob.megolm_decrypt(7, ALICE, &sid, &ct0)
-                .unwrap()
-                .contains("m\"")
-        );
-        assert!(
-            bob.megolm_decrypt(7, ALICE, "", &ct1)
-                .unwrap()
-                .contains("m2")
-        );
+        // Import: one table (plus the olm ratchet that carried it). Decrypt:
+        // nothing.
+        alice.deliver_owed(ALICE, 7, BOB, &bob);
+        assert_eq!(wrote(&alice_store), ["olm_sessions", "pending_shares"]);
+        assert_eq!(wrote(&bob_store), ["olm_sessions", "megolm_in"]);
+        assert!(bob.megolm_decrypt(7, ALICE, &ct).is_ok());
         assert!(wrote(&bob_store).is_empty());
     }
 
-    /// (hint) Empty-id decrypts try the last successful session first and
-    /// still fall back to the full scan when the hint is stale (a rotation
-    /// happened between messages), so history stays readable.
+    /// (hint) Decrypts try the last successful session first and still fall
+    /// back to the full scan when the hint is stale (a rotation happened
+    /// between messages), so history stays readable.
     #[test]
     fn megolm_decrypt_hint_falls_back_across_rotation() {
-        let world = World::new();
+        let World { alice, bob, .. } = World::new();
         const CHANNEL: i64 = 11;
-        let chat = r#"{"chat":{"text":"m","reply_to":null}}"#;
+        let (sid0, ct0) = alice.send(CHANNEL, &[(BOB, &bob)]);
+        alice.deliver_owed(ALICE, CHANNEL, BOB, &bob);
+        assert!(bob.megolm_decrypt(CHANNEL, ALICE, &ct0).is_ok());
+        let hint = |e: &Engine| e.lock().megolm_hint.get(&(CHANNEL, ALICE)).cloned();
+        assert_eq!(hint(&bob), Some(sid0));
 
-        let (_, ct0) = world.alice.megolm_encrypt(CHANNEL, chat).unwrap();
-        world.share_current(CHANNEL, &world.bob, BOB);
+        // Retire the session; the next send opens another.
+        alice.sync_recipients(CHANNEL, &[]).unwrap();
+        let (sid1, ct1) = alice.send(CHANNEL, &[(BOB, &bob)]);
+        alice.deliver_owed(ALICE, CHANNEL, BOB, &bob);
+        assert!(bob.megolm_decrypt(CHANNEL, ALICE, &ct1).is_ok());
+        assert_eq!(hint(&bob), Some(sid1));
 
-        // A successful empty-id decrypt seeds the hint with the winner.
-        assert!(world.bob.megolm_decrypt(CHANNEL, ALICE, "", &ct0).is_ok());
-        let sid0 = world
-            .bob
-            .lock()
-            .megolm_hint
-            .get(&(CHANNEL, ALICE))
-            .cloned()
-            .expect("empty-id decrypt seeds the hint");
-
-        // Fill the session to the message cap; the next send rotates.
-        for _ in 0..99 {
-            world.alice.megolm_encrypt(CHANNEL, chat).unwrap();
-        }
-        let (sid1, ct_new) = world.alice.megolm_encrypt(CHANNEL, chat).unwrap();
-        assert_ne!(sid0, sid1);
-        world.share_current(CHANNEL, &world.bob, BOB);
-
-        // The hint names sid0, so the new session's message goes hint-miss →
-        // scan, and the hint moves to the winner.
-        assert!(
-            world
-                .bob
-                .megolm_decrypt(CHANNEL, ALICE, "", &ct_new)
-                .is_ok()
-        );
-        assert_eq!(
-            world.bob.lock().megolm_hint.get(&(CHANNEL, ALICE)),
-            Some(&sid1)
-        );
-
-        // A stale hint never blocks history: ct0 belongs to sid0 but the
-        // hint names sid1 — the fallback scan still finds the old session.
-        assert!(world.bob.megolm_decrypt(CHANNEL, ALICE, "", &ct0).is_ok());
+        // A stale hint never blocks history.
+        assert!(bob.megolm_decrypt(CHANNEL, ALICE, &ct0).is_ok());
     }
 
     /// File encryption roundtrip and tamper detection.

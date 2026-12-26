@@ -27,6 +27,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::crypto::Engine;
 use crate::state::guard;
+use crate::state::trust::Pin;
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -40,7 +41,11 @@ use crate::state::guard;
 ///
 /// v1 is the original schema (the `messages` table predates the `deleted`
 /// column); v2 is the `ALTER TABLE` that was previously swallowed by a
-/// best-effort `execute` whose error meant "already there".
+/// best-effort `execute` whose error meant "already there"; v3 adds identity
+/// pins (ADR 0009), received session shares that still have to be imported,
+/// the Megolm positions already seen, and why a message has no plaintext. It
+/// also reopens rows an older client had written off as undecryptable: the
+/// ciphertext is still there and the key may have arrived since.
 const MIGRATIONS: &[(u32, &str)] = &[
     (
         1,
@@ -95,7 +100,63 @@ CREATE TABLE IF NOT EXISTS dm(
         2,
         "ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
     ),
+    (
+        3,
+        "
+CREATE TABLE identity_pins(
+    account_id INTEGER PRIMARY KEY,
+    key        TEXT NOT NULL,
+    verified   INTEGER NOT NULL DEFAULT 0,
+    presented  TEXT NULL
+);
+CREATE TABLE held_mail(
+    item_id       INTEGER PRIMARY KEY,
+    sender_id     INTEGER NOT NULL,
+    content       BLOB NOT NULL,
+    opened        INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE megolm_seen(
+    channel_id INTEGER NOT NULL,
+    sender_id  INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    position   INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    PRIMARY KEY(channel_id, sender_id, session_id, position)
+) WITHOUT ROWID;
+ALTER TABLE messages ADD COLUMN locked INTEGER NOT NULL DEFAULT 0;
+UPDATE messages SET plaintext = NULL WHERE plaintext = '[undecryptable]';
+",
+    ),
 ];
+
+/// Why a cached message has no plaintext (`messages.locked`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Locked {
+    /// Its session key has not arrived; retried whenever one does.
+    WaitingForKey,
+    /// Damaged, malformed, or a copy of another message.
+    Invalid,
+    /// Sent before the point our key for its session starts at.
+    BeforeKey,
+}
+
+/// Mailbox items kept per sender ([`Store::hold_mail`]); the oldest is
+/// dropped beyond this.
+const MAX_HELD_MAIL: i64 = 200;
+
+/// A mailbox item taken off the Instance but not dealt with yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldMail {
+    pub item_id: i64,
+    pub sender_id: i64,
+    /// The base64 ciphertext as received while its sender's identity is
+    /// unknown or not accepted; once `opened`, the session share in it,
+    /// sealed by [`crate::crypto::Engine::seal_local`].
+    pub content: Vec<u8>,
+    pub opened: bool,
+    pub created_at_ms: i64,
+}
 
 // ---------------------------------------------------------------------------
 // Store
@@ -282,12 +343,162 @@ impl Store {
     /// Drop every pickled crypto blob. Called when a different account signs
     /// in on this device: the pickles belong to exactly one account (the
     /// pickle passphrase is per-username in the secrets file), so keeping them
-    /// would make [`Engine::new`] fail with a wrong-passphrase error.
+    /// would make [`Engine::new`] fail with a wrong-passphrase error. The
+    /// identity pins and unimported shares are that account's as well.
     pub fn clear_pickles(&self) -> Result<(), String> {
         let conn = guard(&self.write);
-        conn.execute("DELETE FROM keys", [])
-            .map_err(|e| format!("keys: {e}"))?;
+        conn.execute_batch(
+            "BEGIN;
+             DELETE FROM keys;
+             DELETE FROM identity_pins;
+             DELETE FROM held_mail;
+             DELETE FROM megolm_seen;
+             COMMIT;",
+        )
+        .map_err(|e| format!("keys: {e}"))
+    }
+
+    // -- identity pins (ADR 0009) ----------------------------------------------
+
+    pub fn put_pin(&self, account_id: i64, pin: &Pin) -> Result<(), String> {
+        let conn = guard(&self.write);
+        conn.prepare_cached(
+            "INSERT INTO identity_pins(account_id, key, verified, presented)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id) DO UPDATE SET key = excluded.key,
+                 verified = excluded.verified, presented = excluded.presented",
+        )
+        .and_then(|mut stmt| {
+            stmt.execute(params![account_id, pin.key, pin.verified, pin.presented])
+        })
+        .map_err(|e| format!("identity_pins: {e}"))?;
         Ok(())
+    }
+
+    /// Every pinned identity. An error is not "no pins": treating it so would
+    /// silently trust whatever key is presented next.
+    pub fn pins(&self) -> Result<Vec<(i64, Pin)>, String> {
+        let conn = guard(&self.read);
+        let run = || -> rusqlite::Result<Vec<(i64, Pin)>> {
+            conn.prepare_cached("SELECT account_id, key, verified, presented FROM identity_pins")?
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        Pin {
+                            key: r.get(1)?,
+                            verified: r.get(2)?,
+                            presented: r.get(3)?,
+                        },
+                    ))
+                })?
+                .collect()
+        };
+        run().map_err(|e| format!("identity_pins: {e}"))
+    }
+
+    // -- mailbox items not dealt with yet ---------------------------------------
+
+    /// Keep a mailbox item, or replace it by its opened form, until its
+    /// session share is imported. It may be acked once this returned `Ok`.
+    pub fn hold_mail(&self, mail: &HeldMail) -> Result<(), String> {
+        let conn = guard(&self.write);
+        let run = || -> rusqlite::Result<()> {
+            conn.prepare_cached(
+                "INSERT OR REPLACE INTO held_mail(
+                     item_id, sender_id, content, opened, created_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                mail.item_id,
+                mail.sender_id,
+                mail.content,
+                mail.opened,
+                mail.created_at_ms
+            ])?;
+            conn.prepare_cached(
+                "DELETE FROM held_mail WHERE sender_id = ?1 AND item_id NOT IN (
+                     SELECT item_id FROM held_mail WHERE sender_id = ?1
+                     ORDER BY item_id DESC LIMIT ?2)",
+            )?
+            .execute(params![mail.sender_id, MAX_HELD_MAIL])?;
+            Ok(())
+        };
+        run().map_err(|e| format!("held_mail: {e}"))
+    }
+
+    /// Everything held, in arrival order.
+    pub fn held_mail(&self) -> Vec<HeldMail> {
+        let conn = guard(&self.read);
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT item_id, sender_id, content, opened, created_at_ms
+             FROM held_mail ORDER BY item_id",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(HeldMail {
+                item_id: r.get(0)?,
+                sender_id: r.get(1)?,
+                content: r.get(2)?,
+                opened: r.get(3)?,
+                created_at_ms: r.get(4)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    pub fn drop_held_mail(&self, item_id: i64) -> Result<(), String> {
+        let conn = guard(&self.write);
+        conn.prepare_cached("DELETE FROM held_mail WHERE item_id = ?1")
+            .and_then(|mut stmt| stmt.execute(params![item_id]))
+            .map_err(|e| format!("held_mail: {e}"))?;
+        Ok(())
+    }
+
+    /// Whether we have ever received a message by `sender_id` in this channel.
+    pub fn has_message_from(&self, channel_id: i64, sender_id: i64) -> bool {
+        let conn = guard(&self.read);
+        conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE channel_id = ?1 AND sender_id = ?2)",
+        )
+        .and_then(|mut stmt| stmt.query_row(params![channel_id, sender_id], |r| r.get(0)))
+        .unwrap_or(false)
+    }
+
+    /// Record that `message_id` used this position of a sender's Megolm
+    /// session. `false` if another message already did: a sender never reuses
+    /// one, so this is a copy.
+    pub fn claim_megolm_position(
+        &self,
+        channel_id: i64,
+        sender_id: i64,
+        session_id: &str,
+        position: u32,
+        message_id: i64,
+    ) -> Result<bool, String> {
+        let conn = guard(&self.write);
+        let run = || -> rusqlite::Result<i64> {
+            conn.prepare_cached(
+                "INSERT OR IGNORE INTO megolm_seen(
+                     channel_id, sender_id, session_id, position, message_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                channel_id, sender_id, session_id, position, message_id
+            ])?;
+            conn.prepare_cached(
+                "SELECT message_id FROM megolm_seen
+                 WHERE channel_id = ?1 AND sender_id = ?2 AND session_id = ?3 AND position = ?4",
+            )?
+            .query_row(params![channel_id, sender_id, session_id, position], |r| {
+                r.get(0)
+            })
+        };
+        run()
+            .map(|holder| holder == message_id)
+            .map_err(|e| format!("megolm_seen: {e}"))
     }
 
     // -- messages --------------------------------------------------------------
@@ -399,9 +610,56 @@ impl Store {
             .flatten()
     }
 
-    /// Mark a message deleted (an [`crate::crypto::Envelope::Delete`] asked
-    /// peers to hide it). Queries filter deleted rows out; the ciphertext
-    /// stays for audit.
+    /// Record why a message has no plaintext.
+    pub fn set_locked(&self, msg_id: i64, why: Locked) -> Result<(), String> {
+        let code = match why {
+            Locked::WaitingForKey => 0,
+            Locked::Invalid => 1,
+            Locked::BeforeKey => 2,
+        };
+        let conn = guard(&self.write);
+        conn.prepare_cached("UPDATE messages SET locked = ?2 WHERE id = ?1")
+            .and_then(|mut stmt| stmt.execute(params![msg_id, code]))
+            .map_err(|e| format!("messages: {e}"))?;
+        Ok(())
+    }
+
+    /// Why a message without plaintext is unreadable.
+    pub fn locked(&self, msg_id: i64) -> Locked {
+        let conn = guard(&self.read);
+        let code: i64 = conn
+            .prepare_cached("SELECT locked FROM messages WHERE id = ?1")
+            .and_then(|mut stmt| stmt.query_row(params![msg_id], |r| r.get(0)))
+            .unwrap_or(0);
+        match code {
+            1 => Locked::Invalid,
+            2 => Locked::BeforeKey,
+            _ => Locked::WaitingForKey,
+        }
+    }
+
+    /// Hide `target` on its author's request (an
+    /// [`crate::crypto::Envelope::Delete`]). `false`, and no effect, unless
+    /// the target is a message by `sender_id` in this very channel.
+    pub fn delete_own_message(
+        &self,
+        channel_id: i64,
+        sender_id: i64,
+        target: i64,
+    ) -> Result<bool, String> {
+        let conn = guard(&self.write);
+        conn.prepare_cached(
+            "UPDATE messages SET deleted = 1
+             WHERE id = ?1 AND channel_id = ?2 AND sender_id = ?3",
+        )
+        .and_then(|mut stmt| stmt.execute(params![target, channel_id, sender_id]))
+        .map(|changed| changed > 0)
+        .map_err(|e| format!("messages: {e}"))
+    }
+
+    /// Mark a message deleted (the Instance announced it, or it was a control
+    /// message with nothing to show). Queries filter deleted rows out; the
+    /// ciphertext stays for audit.
     pub fn delete_message(&self, msg_id: i64) -> Result<(), String> {
         let conn = guard(&self.write);
         conn.prepare_cached("UPDATE messages SET deleted = 1 WHERE id = ?1")
@@ -410,14 +668,14 @@ impl Store {
         Ok(())
     }
 
-    /// `(id, sender_id, content)` of cached messages in a channel that still
-    /// have no decrypted plaintext — the retry set for history backfill once
-    /// a Megolm session share arrives.
+    /// `(id, sender_id, content)` of cached messages in a channel that are
+    /// still waiting for their session key — the retry set for history
+    /// backfill once a Megolm session share arrives.
     pub fn undecrypted(&self, channel_id: i64) -> Vec<(i64, i64, String)> {
         let conn = guard(&self.read);
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT id, sender_id, content FROM messages
-             WHERE channel_id = ?1 AND deleted = 0 AND plaintext IS NULL
+             WHERE channel_id = ?1 AND deleted = 0 AND plaintext IS NULL AND locked = 0
              ORDER BY id",
         ) else {
             return Vec::new();
@@ -465,26 +723,6 @@ impl Store {
             return Vec::new();
         };
         rows.filter_map(|r| r.ok()).collect()
-    }
-
-    // -- outbound megolm channels (C3 bookkeeping) -----------------------------
-
-    /// Channels for which this device holds an outbound Megolm session (i.e.
-    /// we have sent there), persisted so guild-newcomer sharing survives a
-    /// restart.
-    pub fn save_outbound_channels(&self, channels: &HashSet<i64>) -> Result<(), String> {
-        let ids: Vec<i64> = channels.iter().copied().collect();
-        self.set_setting(
-            "outbound_channels",
-            &serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into()),
-        )
-    }
-
-    pub fn load_outbound_channels(&self) -> HashSet<i64> {
-        self.setting("outbound_channels")
-            .and_then(|s| serde_json::from_str::<Vec<i64>>(&s).ok())
-            .map(|ids| ids.into_iter().collect())
-            .unwrap_or_default()
     }
 
     // -- world cache ---------------------------------------------------------------
@@ -799,8 +1037,8 @@ pub fn pickle_passphrase(username: &str) -> Result<String, String> {
     Ok(p)
 }
 
-/// Build the crypto engine for `username` and load the persisted outbound
-/// Megolm channel set (used for share-to-newcomer bookkeeping).
+/// Build the crypto engine for `username`. (The channel set next to it is
+/// always empty: the engine itself persists who holds which session.)
 ///
 /// Callers that may be switching accounts (login screen) should call
 /// [`Store::clear_pickles`] first when the username differs from the one the
@@ -813,8 +1051,7 @@ pub fn bootstrap_engine(
     let passphrase = pickle_passphrase(username)?;
     let engine = Engine::new(Arc::new(KeyStoreImpl(store.clone())), passphrase)
         .map_err(|e| format!("crypto engine init failed: {e}"))?;
-    let outbound = lock_store(store).load_outbound_channels();
-    Ok((Arc::new(engine), outbound))
+    Ok((Arc::new(engine), HashSet::new()))
 }
 
 // ---------------------------------------------------------------------------
@@ -825,24 +1062,25 @@ pub fn bootstrap_engine(
 /// `PRAGMA user_version`, in order, bumping the version after each step so
 /// a migration runs exactly once per database. A pre-migration database
 /// (`user_version = 0`) created by the old `SCHEMA` constant already had
-/// the `deleted` column folded in; detect that and fast-forward so the v2
-/// `ALTER TABLE` does not fail on the existing column.
+/// the `deleted` column folded in; detect that and fast-forward past v2 so
+/// its `ALTER TABLE` does not fail on the existing column.
 fn run_migrations(write: &Connection) -> rusqlite::Result<()> {
-    let latest = MIGRATIONS.last().map(|(v, _)| *v).unwrap_or(0);
     let mut current: u32 = write.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if current == 0 && has_column(write, "messages", "deleted")? {
         // Old code created `messages` with `deleted` already present but
-        // never set user_version; skip ahead to the latest migration's
-        // end state instead of re-ALTERing the column.
-        write.execute_batch(&format!("PRAGMA user_version = {latest}"))?;
-        current = latest;
+        // never set user_version; that is the state after v2.
+        write.execute_batch("PRAGMA user_version = 2")?;
+        current = 2;
     }
     for &(version, sql) in MIGRATIONS {
         if version > current {
-            write.execute_batch(sql)?;
-            // `PRAGMA user_version = N` does not accept a bound parameter;
-            // the integer is a compile-time constant formatted in.
-            write.execute_batch(&format!("PRAGMA user_version = {version}"))?;
+            // One transaction, so a crash leaves the step either undone or
+            // done, never half-applied. `PRAGMA user_version = N` does not
+            // accept a bound parameter; the integer is a compile-time
+            // constant formatted in.
+            let tx = write.unchecked_transaction()?;
+            tx.execute_batch(&format!("{sql}; PRAGMA user_version = {version}"))?;
+            tx.commit()?;
         }
     }
     Ok(())
@@ -938,21 +1176,6 @@ mod tests {
     }
 
     #[test]
-    fn outbound_channels_roundtrip() {
-        let s = tmp_store("outbound");
-        assert!(s.load_outbound_channels().is_empty());
-        let mut set = HashSet::new();
-        set.insert(1);
-        set.insert(42);
-        s.save_outbound_channels(&set).unwrap();
-        assert_eq!(s.load_outbound_channels(), set);
-        // Reopen semantics: settings persist in the same file; overwrite wins.
-        let set2 = HashSet::from([42]);
-        s.save_outbound_channels(&set2).unwrap();
-        assert_eq!(s.load_outbound_channels(), set2);
-    }
-
-    #[test]
     fn undecrypted_tracks_plaintext_and_delete() {
         let s = tmp_store("undecrypted");
         s.append_message(&msg(1, 10)).unwrap();
@@ -962,6 +1185,18 @@ mod tests {
         let rows = s.undecrypted(10);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0], (1, 7, "cipher-1".to_string()));
+        assert_eq!(s.locked(1), Locked::WaitingForKey);
+
+        // A message no key can open leaves the retry set and says why.
+        s.append_message(&msg(4, 10)).unwrap();
+        s.append_message(&msg(5, 10)).unwrap();
+        s.set_locked(4, Locked::Invalid).unwrap();
+        s.set_locked(5, Locked::BeforeKey).unwrap();
+        assert_eq!(s.undecrypted(10).len(), 3);
+        assert_eq!(s.locked(4), Locked::Invalid);
+        assert_eq!(s.locked(5), Locked::BeforeKey);
+        s.delete_message(4).unwrap();
+        s.delete_message(5).unwrap();
 
         // Decrypting one row removes just it from the retry set.
         s.set_plaintext(2, "hello").unwrap();
@@ -978,6 +1213,58 @@ mod tests {
         s.delete_message(2).unwrap();
         let visible: Vec<i64> = s.messages_for(10, None, 50).iter().map(|m| m.id).collect();
         assert_eq!(visible, vec![1]);
+    }
+
+    #[test]
+    fn only_the_author_deletes_and_only_in_the_same_channel() {
+        let s = tmp_store("delete-own");
+        s.append_message(&msg(1, 10)).unwrap(); // by account 7
+        assert!(!s.delete_own_message(10, 8, 1).unwrap(), "another account");
+        assert!(!s.delete_own_message(11, 7, 1).unwrap(), "another channel");
+        assert!(!s.delete_own_message(10, 7, 2).unwrap(), "unknown target");
+        assert_eq!(s.messages_for(10, None, 50).len(), 1);
+        assert!(s.delete_own_message(10, 7, 1).unwrap());
+        assert!(s.messages_for(10, None, 50).is_empty());
+    }
+
+    #[test]
+    fn a_megolm_position_belongs_to_one_message() {
+        let s = tmp_store("position");
+        assert!(s.claim_megolm_position(10, 7, "sid", 0, 1).unwrap());
+        assert!(
+            s.claim_megolm_position(10, 7, "sid", 0, 1).unwrap(),
+            "decrypting the same message again is not a replay"
+        );
+        assert!(!s.claim_megolm_position(10, 7, "sid", 0, 2).unwrap());
+        assert!(s.claim_megolm_position(10, 7, "sid", 1, 2).unwrap());
+        assert!(s.claim_megolm_position(10, 7, "other", 0, 3).unwrap());
+    }
+
+    fn mail(item_id: i64, sender_id: i64, content: &[u8], opened: bool) -> HeldMail {
+        HeldMail {
+            item_id,
+            sender_id,
+            content: content.to_vec(),
+            opened,
+            created_at_ms: 5,
+        }
+    }
+
+    #[test]
+    fn held_mail_is_kept_per_sender_up_to_a_cap() {
+        let s = tmp_store("held-mail");
+        s.hold_mail(&mail(1, 9, b"theirs", false)).unwrap();
+        for id in 2..MAX_HELD_MAIL + 7 {
+            s.hold_mail(&mail(id, 7, b"x", false)).unwrap();
+        }
+        let held = s.held_mail();
+        assert_eq!(held.len() as i64, MAX_HELD_MAIL + 1);
+        assert_eq!(held[0], mail(1, 9, b"theirs", false));
+        assert_eq!(held[1].item_id, 7, "the oldest of the busy sender went");
+        s.hold_mail(&mail(1, 9, b"sealed", true)).unwrap();
+        assert_eq!(s.held_mail()[0], mail(1, 9, b"sealed", true));
+        s.drop_held_mail(1).unwrap();
+        assert_eq!(s.held_mail().len() as i64, MAX_HELD_MAIL);
     }
 
     #[test]
@@ -1000,6 +1287,8 @@ mod tests {
         let s = tmp_store("pickles");
         s.put_pickle("olm_account", b"blob-a").unwrap();
         s.put_pickle("megolm_out", b"blob-b").unwrap();
+        s.put_pin(2, &Pin::new("key")).unwrap();
+        s.hold_mail(&mail(1, 2, b"share", true)).unwrap();
         assert_eq!(
             s.pickle("olm_account").as_deref(),
             Some(b"blob-a".as_slice())
@@ -1007,6 +1296,8 @@ mod tests {
         s.clear_pickles().unwrap();
         assert!(s.pickle("olm_account").is_none());
         assert!(s.pickle("megolm_out").is_none());
+        assert!(s.pins().unwrap().is_empty());
+        assert!(s.held_mail().is_empty());
     }
 
     #[test]
@@ -1145,7 +1436,10 @@ mod tests {
                     attachment_json TEXT NULL, created_at_ms INTEGER NOT NULL,
                     plaintext TEXT NULL,
                     deleted INTEGER NOT NULL DEFAULT 0
-                );",
+                );
+                INSERT INTO messages VALUES
+                    (8, 10, 7, 'chat', 'cipher-8', NULL, NULL, 8, '[undecryptable]', 0),
+                    (9, 10, 7, 'chat', 'cipher-9', NULL, NULL, 9, 'read long ago', 0);",
             )
             .unwrap();
             // Deliberately do NOT set user_version.
@@ -1157,8 +1451,11 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, latest);
+        // Rows an older client had given up on wait for their key again.
+        assert_eq!(s.undecrypted(10), vec![(8, 7, "cipher-8".to_string())]);
+        assert_eq!(s.plaintext(9).as_deref(), Some("read long ago"));
         // And the store is usable after the fast-forward.
         s.append_message(&msg(1, 10)).unwrap();
-        assert_eq!(s.messages_for(10, None, 50).len(), 1);
+        assert_eq!(s.messages_for(10, None, 50).len(), 3);
     }
 }

@@ -25,11 +25,11 @@ const RING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Rendered every frame after the main view.
 pub fn overlay(ctx: &egui::Context, state: &Arc<Mutex<ClientState>>, rt: &tokio::runtime::Handle) {
     // 1. Connection-level teardown (logout / reconnect kills signaling).
-    teardown_if_disconnected(state);
+    teardown_if_disconnected(state, rt);
 
     // 2. Engine-reported end (peer hangup, ICE death, no answer): drop the
     //    registry entry so the chrome disappears with the session.
-    teardown_if_finished(state);
+    teardown_if_finished(state, rt);
 
     // 3. Drain relayed call signals.
     let signals = {
@@ -38,8 +38,8 @@ pub fn overlay(ctx: &egui::Context, state: &Arc<Mutex<ClientState>>, rt: &tokio:
             .map(|m| std::mem::take(&mut m.pending_signals))
             .unwrap_or_default()
     };
-    for (from, call_id, kind) in signals {
-        super::route_signal(from, call_id, kind, state);
+    for signal in signals {
+        super::route_signal(signal, state);
     }
 
     // 4. Voice roster → engine (channel calls).
@@ -58,7 +58,7 @@ pub fn overlay(ctx: &egui::Context, state: &Arc<Mutex<ClientState>>, rt: &tokio:
         .as_ref()
         .is_some_and(|i| i.arrived.elapsed() > RING_TIMEOUT)
     {
-        decline_incoming(state);
+        decline_incoming(state, rt);
         incoming = None;
     }
     // Keyboard: Escape declines a ringing prompt, or — with no prompt up
@@ -66,7 +66,7 @@ pub fn overlay(ctx: &egui::Context, state: &Arc<Mutex<ClientState>>, rt: &tokio:
     // the call — leaves the live call.
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         if incoming.is_some() {
-            decline_incoming(state);
+            decline_incoming(state, rt);
             incoming = None;
         } else if live.is_some() && ctx.memory(|m| m.focused().is_none()) {
             leave_active_call(state, rt);
@@ -181,7 +181,7 @@ fn incoming_window(
                     accept_incoming(state, rt);
                 }
                 if ui.button("Decline").clicked() {
-                    decline_incoming(state);
+                    decline_incoming(state, rt);
                 }
             });
             ui.weak("esc to decline");

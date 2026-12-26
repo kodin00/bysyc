@@ -35,8 +35,8 @@ use crate::app::BysycApp;
 use crate::crypto::Envelope;
 use crate::net::{self, NetHandle};
 use crate::state::{ClientState, ConnStatus, MainState, Selection, TYPING_TTL_SECS, guard, now_ms};
-use crate::store::Store;
-use crate::views::attachments;
+use crate::store::{Locked, Store};
+use crate::views::{attachments, trust};
 
 /// View-lifetime UI state (input buffers, throttles).
 pub struct MainView {
@@ -62,6 +62,8 @@ pub struct MainView {
     pub new_channel_voice: bool,
     /// "+ dm" friend picker open?
     pub dm_picker: bool,
+    /// Whose Identity Keys the fingerprint window shows, while open.
+    pub identities: Option<trust::IdentityScope>,
     /// Settings window open (audio device pickers etc.).
     pub settings_open: bool,
     /// (channel, when) of the last auto-triggered "Load older" fetch — a
@@ -127,6 +129,9 @@ pub struct MainView {
     /// new visible row). Render borrows from here instead of querying the
     /// store per row per frame.
     pub plaintexts: HashMap<i64, String>,
+    /// Why the visible messages missing from [`MainView::plaintexts`] are
+    /// unreadable; re-read while they are, as the key may arrive any time.
+    pub locked: HashMap<i64, Locked>,
     /// Display names by account id, resolved from the roster once per
     /// unknown id (replacing the O(roster) `account_name` scan per row).
     /// Unknown ids are NOT cached — their roster entry may appear later.
@@ -200,6 +205,7 @@ impl MainView {
             new_channel_name: String::new(),
             new_channel_voice: false,
             dm_picker: false,
+            identities: None,
             settings_open: false,
             last_load_attempt: None,
             image_cache: HashMap::new(),
@@ -219,6 +225,7 @@ impl MainView {
             channel_popup_focus: false,
             msg_delete_confirm: None,
             plaintexts: HashMap::new(),
+            locked: HashMap::new(),
             names: HashMap::new(),
             file_envs: HashMap::new(),
             row_heights: HashMap::new(),
@@ -338,7 +345,7 @@ pub fn show(app: &mut BysycApp, ui: &mut egui::Ui) {
         .min_size(mid_min)
         .max_size(400.0)
         .show(ui, |ui| {
-            middle(ui, state, rt, main_view, &ctx, snap.as_ref())
+            middle(ui, state, store, rt, main_view, &ctx, snap.as_ref())
         });
 
     egui::CentralPanel::default().show(ui, |ui| {
@@ -347,6 +354,8 @@ pub fn show(app: &mut BysycApp, ui: &mut egui::Ui) {
 
     // Transient popups driven by background tasks (invite codes).
     invite_window(state, &ctx);
+
+    trust::identity_window(&ctx, state, &mut main_view.identities);
 
     // Audio device settings (output/input pickers).
     crate::views::settings::settings_window(&ctx, state, store, rt, &mut main_view.settings_open);
@@ -624,7 +633,7 @@ fn spawn_guild_rest<F, Fut>(
                 if let Some(m) = st.main_mut()
                     && !m.guilds.iter().any(|x| x.id == g.id)
                 {
-                    m.guilds.push(g);
+                    m.upsert_guild(g);
                 }
             }
             Err(e) => {
@@ -896,6 +905,7 @@ fn middle_min_width(ctx: &egui::Context, style: &egui::Style, snap: &PanelSnap) 
         w = w.max(text_w(&format!("@{}", d.peer.username), &heading));
     }
     w = w.max(text_w("private, end-to-end encrypted", &body) + gap + btn("Call", &button));
+    w = w.max(btn("identity keys", &small));
 
     // Friends pane: headings, request rows with their action buttons,
     // friend rows, and the add-friend strip (fixed 130-wide input).
@@ -912,9 +922,10 @@ fn middle_min_width(ctx: &egui::Context, style: &egui::Style, snap: &PanelSnap) 
         w = w.max(text_w(&f.username, &body) + gap + btn("cancel", &small));
     }
     if !friends.is_empty() {
-        // A friend row also carries the "Message" button (no presence-dot
-        // width difference — same dot either way).
-        w = w.max(dot + gap + text_w(&friends[0].username, &body) + gap + btn("Message", &button));
+        // A friend row also carries the "Message" and "identity" buttons (no
+        // presence-dot width difference — same dot either way).
+        let buttons = btn("Message", &button) + gap + btn("identity", &small);
+        w = w.max(dot + gap + text_w(&friends[0].username, &body) + gap + buttons);
     }
     w = w.max(130.0 + gap + btn("Send request", &button));
 
@@ -989,6 +1000,7 @@ fn cached_middle_min_width(
 fn middle(
     ui: &mut egui::Ui,
     state: &Arc<Mutex<ClientState>>,
+    store: &Arc<Mutex<Store>>,
     rt: &tokio::runtime::Handle,
     mv: &mut MainView,
     ctx: &egui::Context,
@@ -1001,7 +1013,7 @@ fn middle(
     egui::ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| match selected {
-            Selection::Friends => friends_panel(ui, state, rt, mv, ctx, snap),
+            Selection::Friends => friends_panel(ui, state, store, rt, mv, ctx, snap),
             Selection::Dm(ch) => {
                 let Some(peer) = snap
                     .dms
@@ -1016,6 +1028,9 @@ fn middle(
                 if ui.button("Call").clicked() {
                     crate::call::start_private_call(state, rt, peer.clone(), ch);
                 }
+                if ui.small_button("identity keys").clicked() {
+                    mv.identities = Some(trust::IdentityScope::Channel(ch));
+                }
             }
             Selection::Channel(ch) => {
                 let Some(g) = guilds
@@ -1026,6 +1041,9 @@ fn middle(
                     return;
                 };
                 ui.heading(g.name.as_str());
+                if ui.small_button("identity keys").clicked() {
+                    mv.identities = Some(trust::IdentityScope::Channel(ch));
+                }
                 let is_owner = g.owner_id == my_id;
                 if is_owner {
                     ui.horizontal(|ui| {
@@ -1193,6 +1211,7 @@ fn spawn_channel_rest(
 fn friends_panel(
     ui: &mut egui::Ui,
     state: &Arc<Mutex<ClientState>>,
+    store: &Arc<Mutex<Store>>,
     rt: &tokio::runtime::Handle,
     mv: &mut MainView,
     ctx: &egui::Context,
@@ -1203,6 +1222,7 @@ fn friends_panel(
 
     ui.heading("Friends");
     ui.separator();
+    trust::warnings(ui, state, store, rt, None);
 
     if !incoming.is_empty() {
         ui.strong("Incoming requests");
@@ -1291,6 +1311,9 @@ fn friends_panel(
             ui.label(f.username.as_str());
             if ui.button("Message").clicked() {
                 open_dm_and_select(state, rt, ctx, f.id);
+            }
+            if ui.small_button("identity").clicked() {
+                mv.identities = Some(trust::IdentityScope::Account(f.id));
             }
         });
     }
@@ -1506,6 +1529,7 @@ fn chat(
 
     let title = snap.map(|s| snap_channel_name(s, ch)).unwrap_or_default();
     ui.heading(title);
+    trust::warnings(ui, state, store, rt, Some(ch));
 
     // First open: seed from SQLite, then fetch the newest REST page.
     let newly_loaded = {
@@ -1917,15 +1941,17 @@ fn chat(
             // new visible rows (temps excluded — their body travels in
             // the dto).
             if !misses.is_empty() {
-                let found: Vec<(i64, String)> = {
-                    let s = guard(store);
-                    misses
-                        .iter()
-                        .filter_map(|&id| s.plaintext(id).map(|p| (id, p)))
-                        .collect()
-                };
-                for (id, p) in found {
-                    mv.plaintexts.insert(id, p);
+                let s = guard(store);
+                for id in misses {
+                    match s.plaintext(id) {
+                        Some(p) => {
+                            mv.plaintexts.insert(id, p);
+                            mv.locked.remove(&id);
+                        }
+                        None => {
+                            mv.locked.insert(id, s.locked(id));
+                        }
+                    }
                 }
             }
             // Reserve the full content height, then lay the visible rows
@@ -2120,6 +2146,22 @@ fn seed_plaintexts(
     }
 }
 
+/// The text of a message, or why there is none.
+fn body_text(ui: &mut egui::Ui, mv: &MainView, row: &RowSnap) {
+    if let Some(text) = mv.plaintexts.get(&row.id) {
+        ui.add(egui::Label::new(text.as_str()).wrap_mode(egui::TextWrapMode::Wrap));
+        return;
+    }
+    let why = mv
+        .locked
+        .get(&row.id)
+        .copied()
+        .unwrap_or(Locked::WaitingForKey);
+    let text = egui::RichText::new(trust::locked_text(why, row.is_mine)).weak();
+    ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap))
+        .on_hover_text(trust::locked_hint(why));
+}
+
 /// Lay out one visible message row (see the virtualized list in `chat`)
 /// and record its measured height for the next walk. Identity — sender
 /// name, grouping verdict, reply target, body — arrives pre-resolved in
@@ -2197,9 +2239,7 @@ fn message_row(
                             mv.touch_image(att.id);
                             attachments::attachment_row(ui, state, rt, ctx, mv, att, fe);
                         } else {
-                            ui.add(
-                                egui::Label::new("[encrypted]").wrap_mode(egui::TextWrapMode::Wrap),
-                            );
+                            body_text(ui, mv, row);
                         }
                         if let Some(fe) = fe {
                             mv.file_envs.insert(row.id, fe);
@@ -2213,13 +2253,7 @@ fn message_row(
                             .wrap_mode(egui::TextWrapMode::Wrap),
                         );
                     } else {
-                        let body = egui::WidgetText::from(
-                            mv.plaintexts
-                                .get(&row.id)
-                                .map(String::as_str)
-                                .unwrap_or("[encrypted]"),
-                        );
-                        ui.add(egui::Label::new(body).wrap_mode(egui::TextWrapMode::Wrap));
+                        body_text(ui, mv, row);
                     }
                 },
             );
@@ -2280,7 +2314,7 @@ fn message_row(
                             .plaintexts
                             .get(&row.id)
                             .map(|p| truncate_preview(p))
-                            .unwrap_or_else(|| "[encrypted]".into());
+                            .unwrap_or_else(|| "[not readable]".into());
                         mv.reply_banner.insert(ch, (row.sender.clone(), snippet));
                     }
                 }
@@ -2340,12 +2374,7 @@ fn fetch_history(
                 }
                 // Rows that arrived before their Megolm session share get a
                 // second chance now that this page is cached.
-                {
-                    let mut st = guard(&state);
-                    if let Some(m) = st.main_mut() {
-                        m.backfill_plaintexts(&store, ch);
-                    }
-                }
+                crate::state::stage_backfill(&state, &store, &ctx, ch);
             }
             Err(e) => {
                 if let Some(m) = guard(&state).main_mut() {

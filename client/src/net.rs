@@ -42,7 +42,6 @@
 //! | `DELETE /channels/{id}/messages/{id}` | delete a message → 204 (every member is told via a WS `MessageDeleted` broadcast) |
 //! | `GET /mailbox` | `Vec<`[`MailboxItem`]`>` |
 //! | `POST /attachments` | [`CreateAttachmentRequest`] → [`CreateAttachmentResponse`] |
-//! | `POST /attachments/image` | raw WebP body → [`ImageUploadResponse`] (server-side images) |
 //! | `GET /turn` | [`TurnInfo`] for C5's calls |
 //!
 //! Errors: every failing REST response is parsed as [`ApiError`] and the
@@ -55,12 +54,12 @@ use std::time::{Duration, Instant};
 
 use bysyc_common::PROTOCOL_VERSION;
 use bysyc_common::protocol::{
-    ApiError, ChannelKind, ClaimedKeys, CreateAttachmentRequest, CreateAttachmentResponse,
-    CreateChannelRequest, CreateGuildInviteRequest, CreateGuildRequest, DmChannel,
-    DownloadUrlResponse, ErrorCode, FriendList, GuildInfo, GuildInviteDto, JoinGuildRequest,
-    LoginRequest, MailboxItem, MessageDto, MessagePage, OpenDmRequest, RegisterRequest,
-    SendMessageRequest, TokenResponse, TurnInfo, UploadOtkRequest, WsClientBody, WsClientMsg,
-    WsServerBody, decode_ws_server_msg, encode_ws_client_msg,
+    ApiError, ClaimedKeys, CreateAttachmentRequest, CreateAttachmentResponse, CreateChannelRequest,
+    CreateGuildInviteRequest, CreateGuildRequest, DmChannel, DownloadUrlResponse, ErrorCode,
+    FriendList, GuildInfo, GuildInviteDto, JoinGuildRequest, LoginRequest, MailboxItem, MessageDto,
+    MessagePage, OpenDmRequest, RegisterRequest, SendMessageRequest, TokenResponse, TurnInfo,
+    UploadOtkRequest, WsClientBody, WsClientMsg, WsServerBody, decode_ws_server_msg,
+    encode_ws_client_msg,
 };
 use eframe::egui::Context;
 use futures_util::{SinkExt, StreamExt};
@@ -100,6 +99,39 @@ pub struct Net {
     base: String,
     token: String,
     http: Arc<reqwest::Client>,
+}
+
+/// Why a key claim or a mailbox item did not go through. The status, when
+/// the Instance answered at all, tells [`crate::sharing`] whether trying
+/// again can help.
+#[derive(Debug)]
+pub struct Refusal {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Refusal {
+        Refusal {
+            status: None,
+            message,
+        }
+    }
+}
+
+/// Send one request of the key exchange and return the body of a success.
+async fn exchange(builder: reqwest::RequestBuilder) -> Result<Vec<u8>, Refusal> {
+    let resp = builder.send().await.map_err(|e| format!("network: {e}"))?;
+    let status = resp.status();
+    let body = resp.bytes().await.map_err(|e| format!("network: {e}"))?;
+    if status.is_success() {
+        return Ok(body.to_vec());
+    }
+    Err(Refusal {
+        status: Some(status.as_u16()),
+        message: serde_json::from_slice::<ApiError>(&body)
+            .map_or_else(|_| format!("HTTP {}", status.as_u16()), |api| api.message),
+    })
 }
 
 impl Net {
@@ -282,21 +314,21 @@ impl Net {
 
     /// Claim a peer's identity key plus one one-time prekey. Destructive on
     /// the server: the OTK (if any) is handed out at most once.
-    pub async fn claim_otk(&self, account_id: i64) -> Result<ClaimedKeys, String> {
-        self.exec(self.authed(reqwest::Method::GET, &format!("/keys/{account_id}")))
-            .await
+    pub async fn claim_otk(&self, account_id: i64) -> Result<ClaimedKeys, Refusal> {
+        let builder = self.authed(reqwest::Method::GET, &format!("/keys/{account_id}"));
+        let body = exchange(builder).await?;
+        serde_json::from_slice(&body).map_err(|e| format!("bad response: {e}").into())
     }
 
     // -- mailbox (directed Olm items) -----------------------------------------
 
     /// Queue one directed ciphertext item (a Megolm `SessionShare` in an Olm
     /// envelope) for a peer, online or offline (`POST /mailbox`, 204).
-    pub async fn post_mailbox(&self, to: i64, content: &str) -> Result<(), String> {
-        self.exec_empty(
-            self.authed(reqwest::Method::POST, "/mailbox")
-                .json(&serde_json::json!({ "to": to, "content": content })),
-        )
-        .await
+    pub async fn post_mailbox(&self, to: i64, content: &str) -> Result<(), Refusal> {
+        let builder = self
+            .authed(reqwest::Method::POST, "/mailbox")
+            .json(&serde_json::json!({ "to": to, "content": content }));
+        exchange(builder).await.map(|_| ())
     }
 
     // -- guilds / channels ---------------------------------------------------
@@ -431,24 +463,6 @@ impl Net {
         .await
     }
 
-    /// Upload a server-side (NOT client-encrypted) image: the raw WebP
-    /// bytes are the request body — no multipart, no query parameters. The
-    /// server validates the RIFF/WEBP magic bytes, stores the bytes under
-    /// its own random name, and answers with the attachment metadata
-    /// (`encrypted == false`, empty nonce); there is no presigned PUT for
-    /// this path.
-    pub async fn upload_image(
-        &self,
-        webp_bytes: &[u8],
-    ) -> Result<bysyc_common::protocol::ImageUploadResponse, String> {
-        self.exec(
-            self.authed(reqwest::Method::POST, "/attachments/image")
-                .header(reqwest::header::CONTENT_TYPE, "image/webp")
-                .body(webp_bytes.to_vec()),
-        )
-        .await
-    }
-
     // -- calls (C5) ------------------------------------------------------------------
 
     pub async fn turn_info(&self) -> Result<TurnInfo, String> {
@@ -485,133 +499,23 @@ pub async fn publish_keys(net: &Net, engine: &Arc<Engine>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Megolm session bootstrap (the C3 send path's network half)
-// ---------------------------------------------------------------------------
-
-/// Share the current outbound Megolm session of `channel_id` with `peer_ids`:
-/// claim each peer's identity key + one OTK, wrap the session key
-/// (`Engine::share_envelopes`), and mailbox each Olm envelope. Also refreshes
-/// [`crate::state::MainState::identities`] from the claim responses.
-///
-/// Order matters (see the engine docs): this runs *before*
-/// [`Engine::drain_pending_shares`], so a creation/rotation share still
-/// carries its index-0 key. Returns how many peers received the share.
-#[allow(clippy::type_complexity)] // (account, username, Option<(identity, signing)>) peer batch
-pub async fn share_session_with_peers(
-    state: &Arc<Mutex<ClientState>>,
-    engine: &Arc<Engine>,
-    net: &Net,
-    channel_id: i64,
-    peer_ids: Vec<i64>,
-) -> usize {
-    #[allow(clippy::type_complexity)]
-    let mut with_keys: Vec<(i64, String, Option<(String, String)>)> = Vec::new();
-    for peer in &peer_ids {
-        match net.claim_otk(*peer).await {
-            Ok(claimed) => {
-                {
-                    let mut st = guard(state);
-                    if let Some(m) = st.main_mut() {
-                        m.identities.insert(*peer, claimed.identity_key.clone());
-                    }
-                }
-                let otk = claimed
-                    .one_time_key
-                    .as_deref()
-                    .and_then(|s| s.split_once(':'))
-                    .map(|(id, key)| (id.to_string(), key.to_string()));
-                with_keys.push((*peer, claimed.identity_key, otk));
-            }
-            Err(e) => eprintln!("bysyc: claiming keys for peer {peer} failed: {e}"),
-        }
-    }
-
-    let envelopes = engine.share_envelopes(channel_id, &with_keys);
-    let mut delivered = 0usize;
-    for (peer, ciphertext) in envelopes {
-        match net.post_mailbox(peer, &ciphertext).await {
-            Ok(()) => delivered += 1,
-            Err(e) => eprintln!("bysyc: mailing session share to peer {peer} failed: {e}"),
-        }
-    }
-
-    // Must be empty after a successful share loop; leftovers mean a share
-    // nobody received (the queue is persisted, so the next send retries it).
-    let leftover = engine.drain_pending_shares();
-    if !leftover.is_empty() {
-        eprintln!(
-            "bysyc: {} pending megolm share(s) undelivered for channel {channel_id} \
-             (will re-share on the next send)",
-            leftover.len()
-        );
-    }
-    delivered
-}
-
-/// Persist the outbound-Megolm channel set to the local store (drives
-/// newcomer sharing after a restart).
-pub fn persist_outbound(state: &Arc<Mutex<ClientState>>, store: &Arc<Mutex<Store>>) {
-    let set = {
-        let st = guard(state);
-        st.main().map(|m| m.outbound.clone()).unwrap_or_default()
-    };
-    let s = guard(store);
-    if let Err(e) = s.save_outbound_channels(&set) {
-        eprintln!("bysyc: persisting outbound channel set failed: {e}");
-    }
-}
-
-/// Share every guild text channel we hold an outbound session for with a
-/// member who just joined, so they can decrypt from their join point onward
-/// (ADR 0001). Spawned by [`drain_followups`] on `MemberJoined`.
-async fn share_to_newcomer(
-    state: Arc<Mutex<ClientState>>,
-    store: Arc<Mutex<Store>>,
-    net: Net,
-    guild_id: i64,
-    member: i64,
-) {
-    let (engine, channels) = {
-        let st = guard(&state);
-        let Some(m) = st.main() else { return };
-        let Some(engine) = m.engine.clone() else {
-            return;
-        };
-        let Some(g) = m.guilds.iter().find(|g| g.id == guild_id) else {
-            return;
-        };
-        let channels: Vec<i64> = g
-            .channels
-            .iter()
-            .filter(|c| c.kind == ChannelKind::Text && m.outbound.contains(&c.id))
-            .map(|c| c.id)
-            .collect();
-        (engine, channels)
-    };
-    for ch in channels {
-        share_session_with_peers(&state, &engine, &net, ch, vec![member]).await;
-        persist_outbound(&state, &store);
-    }
-}
-
 /// Act on follow-up work [`apply_server_msg`] queued: mailbox acks
-/// (`AckMailbox`), and session shares for guild newcomers. Runs after every
-/// applied server message inside the WS loop.
+/// (`AckMailbox`), session keys to share after a roster change, and what
+/// every `Ready` calls for. Runs after every applied server message inside
+/// the WS loop.
 pub fn drain_followups(
     state: &Arc<Mutex<ClientState>>,
-    store: &Arc<Mutex<Store>>,
+    _store: &Arc<Mutex<Store>>,
     handle: &NetHandle,
 ) {
-    let (acks, newcomers) = {
+    let (acks, recipients_changed, just_connected) = {
         let mut st = guard(state);
-        match st.main_mut() {
-            Some(m) => (
-                std::mem::take(&mut m.outbox_acks),
-                std::mem::take(&mut m.pending_newcomers),
-            ),
-            None => (Vec::new(), Vec::new()),
-        }
+        let Some(m) = st.main_mut() else { return };
+        (
+            std::mem::take(&mut m.outbox_acks),
+            std::mem::take(&mut m.recipients_changed),
+            std::mem::take(&mut m.just_connected),
+        )
     };
     if !acks.is_empty() {
         let _ = handle.out.try_send(WsClientMsg {
@@ -619,13 +523,14 @@ pub fn drain_followups(
             body: WsClientBody::AckMailbox { ids: acks },
         });
     }
-    for (guild_id, member) in newcomers {
-        tokio::spawn(share_to_newcomer(
+    if recipients_changed {
+        crate::sharing::kick(state, &handle.net, &tokio::runtime::Handle::current());
+    }
+    if just_connected {
+        crate::call::rejoin_voice_channel(state, &tokio::runtime::Handle::current());
+        tokio::spawn(crate::sharing::check_own_identity(
             Arc::clone(state),
-            Arc::clone(store),
             handle.net.clone(),
-            guild_id,
-            member,
         ));
     }
 }
@@ -772,7 +677,7 @@ fn flush_pending(store: &Arc<Mutex<Store>>, pending: &mut Vec<MessageDto>) {
 
 /// ±30% spread on each reconnect sleep: every client dropped by the same
 /// Instance restart would otherwise retry in lockstep.
-fn jittered(d: Duration) -> Duration {
+pub(crate) fn jittered(d: Duration) -> Duration {
     use rand::RngExt;
     d.mul_f64(rand::rng().random_range(0.7..=1.3))
 }

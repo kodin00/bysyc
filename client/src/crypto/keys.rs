@@ -73,7 +73,8 @@ pub(crate) const SCOPE_OLM_SESSIONS: &str = "olm_sessions";
 pub(crate) const SCOPE_MEGOLM_OUT: &str = "megolm_out";
 /// Scope holding the serialized table of pickled inbound Megolm sessions.
 pub(crate) const SCOPE_MEGOLM_IN: &str = "megolm_in";
-/// Scope holding queued [`crate::crypto::PendingShare`]s not yet mailed out.
+/// Scope holding the [`crate::crypto::megolm::OwedShare`]s the Instance has
+/// not accepted yet (sealed with [`seal_blob`]).
 pub(crate) const SCOPE_PENDING_SHARES: &str = "pending_shares";
 
 /// Salt for deriving the key that encrypts pickles inside the local store.
@@ -104,6 +105,44 @@ pub(crate) fn derive_pickle_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
         acc = sha256(&buf);
     }
     acc
+}
+
+/// Encrypt a blob that holds raw session keys with the pickle key, for state
+/// vodozemac has no pickle for. AES-256-GCM, random nonce prepended.
+pub(crate) fn seal_blob(key: &[u8; 32], plain: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    let nonce: [u8; 12] = rand::random();
+    let sealed = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+        .encrypt(Nonce::from_slice(&nonce), plain)
+        .map_err(|e| anyhow::anyhow!("sealing local blob failed: {e}"))?;
+    Ok([nonce.as_slice(), &sealed].concat())
+}
+
+/// Open a [`seal_blob`] blob.
+pub(crate) fn open_blob(key: &[u8; 32], sealed: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    let (nonce, body) = sealed
+        .split_at_checked(12)
+        .ok_or_else(|| anyhow::anyhow!("sealed local blob is truncated"))?;
+    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+        .decrypt(Nonce::from_slice(nonce), body)
+        .map_err(|e| anyhow::anyhow!("opening local blob failed: {e}"))
+}
+
+/// The human-comparable form of a base64 Identity Key: 160 bits of
+/// `SHA-256(domain || key)` as ten groups of four hex digits.
+pub fn fingerprint(identity_key: &str) -> String {
+    let mut buf = b"bysyc.fingerprint.v1".to_vec();
+    buf.extend_from_slice(identity_key.trim().trim_end_matches('=').as_bytes());
+    let hex: Vec<String> = sha256(&buf)[..20]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| format!("{:02x}{:02x}", c[0], c[1]))
+        .collect();
+    hex.join(" ")
 }
 
 /// SHA-256, FIPS 180-4, self-contained so the crate needs no `sha2` dep.
@@ -241,6 +280,27 @@ mod tests {
         assert_eq!(a, b, "same passphrase + salt must give same key");
         assert_ne!(a, c, "different passphrase must give different key");
         assert_ne!(a, d, "different salt must give different key");
+    }
+
+    #[test]
+    fn sealed_blob_roundtrips_and_detects_tampering() {
+        let key = derive_pickle_key("p", STORE_SALT);
+        let sealed = seal_blob(&key, b"session key").unwrap();
+        assert_eq!(open_blob(&key, &sealed).unwrap(), b"session key");
+        let mut bad = sealed.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(open_blob(&key, &bad).is_err());
+        assert!(open_blob(&key, b"short").is_err());
+        assert!(open_blob(&derive_pickle_key("q", STORE_SALT), &sealed).is_err());
+    }
+
+    #[test]
+    fn fingerprint_is_grouped_and_key_specific() {
+        let a = fingerprint("aaaa");
+        assert_eq!(a.split(' ').count(), 10);
+        assert!(a.split(' ').all(|g| g.len() == 4));
+        assert_eq!(a, fingerprint(" aaaa= "), "padding is not identity");
+        assert_ne!(a, fingerprint("aaab"));
     }
 
     #[test]

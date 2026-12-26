@@ -1,30 +1,22 @@
-//! Attachments: two send flows, one render path (C4).
+//! Attachments: encrypted before they leave the client (C4).
 //!
-//! **E2E-encrypted files** — arbitrary files keep the original C4 posture:
-//! nothing but ciphertext ever leaves the client (ADR 0001). The raw bytes
-//! are AES-GCM-encrypted locally by [`Engine::encrypt_file`], the key and
-//! nonce ride the Megolm-encrypted [`Envelope::File`] alongside the message
-//! row, and the server only ever brokers presigned PUT/GET URLs for the
-//! encrypted blob.
+//! The raw bytes are AES-GCM-encrypted locally by [`Engine::encrypt_file`];
+//! the key, nonce and file name ride the Megolm-encrypted [`Envelope::File`]
+//! alongside the message row, and the server only ever brokers presigned
+//! PUT/GET URLs for the encrypted blob. It learns the ciphertext size, not
+//! the name or type.
 //!
-//! **Server-side images** — png/jpeg/webp/bmp and single-frame gif inputs
-//! are downscaled to ≤ [`MAX_SEND_PX`] and re-encoded locally to lossy
-//! WebP ([`WEBP_QUALITY`]; re-encoding
-//! goes through raw pixels, so ALL EXIF/ICC/metadata is dropped — there is
-//! no metadata path into the encoder), renamed to a random
-//! `img_<hex>.webp` (the original filename never leaves the device), and
-//! POSTed as plaintext bytes to `/attachments/image`, which validates the
-//! WebP magic and stores them itself — no presigned PUT. Privacy tradeoff,
-//! deliberate: these images are NOT end-to-end encrypted; the server (and
-//! anyone who can read its object storage) sees them. What stays E2EE is
-//! the message context around them (the [`Envelope::File`] still rides
-//! Megolm — with empty key/nonce — so only channel members learn an image
-//! was sent). Decoding and downscaling still happen here; there are no
-//! server-side thumbnails. Animated GIFs cannot be re-encoded (no animated
-//! WebP encoder), so they keep the encrypted file flow verbatim.
+//! png/jpeg/webp/bmp and single-frame gif inputs are first downscaled to ≤
+//! [`MAX_SEND_PX`] and re-encoded to lossy WebP ([`WEBP_QUALITY`]; going
+//! through raw pixels drops ALL EXIF/ICC/metadata). Animated GIFs cannot be
+//! re-encoded (no animated WebP encoder), so they are sent verbatim.
 //!
-//! Both flows persist the decrypted [`Envelope::File`] in the local store
-//! at send/decrypt time, and [`MainState::backfill_plaintexts`] rebuilds
+//! Images sent by older clients were uploaded unencrypted through
+//! `/attachments/image`; their envelope has an empty key, and they still
+//! display.
+//!
+//! The decrypted [`Envelope::File`] is persisted in the local store at
+//! send/decrypt time, and [`crate::state::stage_backfill`] rebuilds
 //! `file_meta` from it after a restart — without that, the chip and
 //! preview would vanish (our own rows can never be re-decrypted: the
 //! engine holds no Megolm self-import).
@@ -54,8 +46,8 @@
 //!   RGBA thumbnails — never decrypted originals.
 //! - The disk cache under the data dir (one file per attachment id) stores
 //!   the bytes exactly as they sit in object storage: still-ENCRYPTED
-//!   ciphertext for E2EE files, the already-server-visible WebP for
-//!   server-side images. Each decoded image also persists a downscaled
+//!   ciphertext, or the server-visible WebP of an image from an older
+//!   client. Each decoded image also persists a downscaled
 //!   `<id>.thumb` PNG so the next load (and every load after a restart)
 //!   skips the fetch/decrypt/full decode — only ever the thumbnail,
 //!   never the plaintext original. Plaintext originals are only ever
@@ -86,7 +78,10 @@ use super::main_view::{MainView, net_handle};
 /// Hard cap on the raw file we will read (the server caps ciphertext at
 /// 50 MiB; AES-GCM adds 28 bytes and the envelope a little more).
 pub const MAX_RAW_FILE_BYTES: usize = 48 * 1024 * 1024;
-/// Lossy WebP quality for the server-side image flow (libwebp's 0–100
+/// The name the server gets for every attachment: it needs one, but not the
+/// real one.
+const SERVER_SIDE_NAME: &str = "attachment";
+/// Lossy WebP quality for sent images (libwebp's 0–100
 /// scale; 78 sits just under libwebp's default of 75–80 territory).
 pub const WEBP_QUALITY: f32 = 78.0;
 /// Longest side an uploaded image keeps: inputs are downscaled to ≤ this
@@ -219,10 +214,10 @@ pub fn pending_ui(ui: &mut egui::Ui, mv: &mut MainView, ch: i64) {
     }
 }
 
-/// Send one queued composer attachment: read, then either re-encode to
-/// lossy WebP or AES-GCM encrypt on a dedicated `std::thread` (all slow
-/// enough to matter for 48 MiB), then the network half continues on the
-/// runtime via [`upload_image_and_send`] or [`upload_and_send`].
+/// Send one queued composer attachment: read, re-encode images to lossy
+/// WebP and AES-GCM encrypt on a dedicated `std::thread` (all slow enough to
+/// matter for 48 MiB), then the network half continues on the runtime via
+/// [`upload_and_send`].
 /// Progress is tracked in [`MainState::uploads`] keyed by a fresh
 /// [`UPLOAD_SEQ`] id.
 #[allow(clippy::too_many_arguments)]
@@ -299,29 +294,13 @@ pub fn queue_upload(
             ctx.request_repaint();
             return;
         }
-        // Image inputs take the server-side WebP flow: re-encode right here
-        // (CPU-bound, same thread) and hand off to the image upload task.
-        // Non-images and animated GIFs fall through to the encrypted flow.
-        // The re-encode never compares sizes — the WebP is sent even when
-        // it is the larger of the two.
-        if let Some(webp) = maybe_webp(&bytes) {
-            ctx.request_repaint();
-            if upload_stopped(&state, upload_id, ch, temp) {
-                ctx.request_repaint();
-                return;
-            }
-            let job = ImageUploadJob {
-                me,
-                ch,
-                generation,
-                upload_id,
-                temp,
-                name: random_image_name(),
-                webp,
-            };
-            rt.spawn(upload_image_and_send(state, store, ctx, engine, job));
-            return;
-        }
+        // Images are re-encoded first (CPU-bound, same thread); non-images
+        // and animated GIFs go out as they are. The re-encode never compares
+        // sizes — the WebP is sent even when it is the larger of the two.
+        let (bytes, name) = match maybe_webp(&bytes) {
+            Some(webp) => (webp, webp_name(&file.name)),
+            None => (bytes, file.name),
+        };
         let (ciphertext, key_b64, nonce_b64) = match engine.encrypt_file(&bytes) {
             Ok(x) => x,
             Err(e) => {
@@ -343,7 +322,7 @@ pub fn queue_upload(
             generation,
             upload_id,
             temp,
-            name: file.name,
+            name,
             size: bytes.len(),
             ciphertext,
             key_b64,
@@ -403,12 +382,13 @@ async fn upload_and_send(
         return;
     }
 
-    // 1. Reserve the attachment: the server records id/name/ciphertext-size/
-    //    nonce (all non-secret) and hands back a presigned PUT URL.
+    // 1. Reserve the attachment: the server records id, ciphertext size and
+    //    nonce, and hands back a presigned PUT URL. The real name travels
+    //    in the envelope only.
     let created = match h
         .net
         .create_attachment(&CreateAttachmentRequest {
-            name: name.clone(),
+            name: SERVER_SIDE_NAME.into(),
             size: ciphertext.len() as i64,
             nonce: nonce_b64.clone(),
         })
@@ -519,9 +499,9 @@ async fn upload_and_send(
 }
 
 /// The encrypted send path shared by the chat composer and attachments:
-/// Megolm-encrypt `envelope`, honor the share-first rule (bootstrap or
-/// rotation share goes out strictly BEFORE the message POST), then POST and
-/// reconcile the optimistic temp row.
+/// Megolm-encrypt `envelope` for the channel's current members (whoever
+/// lacks the session key is mailed it first), then POST and reconcile the
+/// optimistic temp row.
 ///
 /// On `Err` nothing is cleaned up — the caller owns the temp row and
 /// decides what the user sees.
@@ -536,39 +516,9 @@ pub async fn encrypt_share_and_send(
     temp: i64,
     attachment_id: Option<i64>,
 ) -> Result<MessageDto, String> {
-    // Everything crypto needs, gathered under one state lock up front
-    // (do_send's pattern; never the reverse order).
-    let gather = {
-        let st = guard(state);
-        st.main().map(|m| {
-            (
-                m.channel_peer_ids(channel_id),
-                !m.outbound.contains(&channel_id),
-                m.outbound_sid.get(&channel_id).cloned(),
-            )
-        })
-    };
-    let Some((peers, need_share, known_sid)) = gather else {
-        return Err("signed out".into());
-    };
-
     let plaintext = serde_json::to_string(envelope).map_err(|e| format!("serialize: {e}"))?;
-    let (sid, ciphertext) = engine
-        .megolm_encrypt(channel_id, &plaintext)
-        .map_err(|e| format!("encrypt: {e}"))?;
-
-    let rotated = known_sid.as_deref() != Some(sid.as_str());
-    if need_share || rotated {
-        net::share_session_with_peers(state, engine, net, channel_id, peers).await;
-        {
-            let mut st = guard(state);
-            if let Some(m) = st.main_mut() {
-                m.outbound.insert(channel_id);
-                m.outbound_sid.insert(channel_id, sid.clone());
-            }
-        }
-        net::persist_outbound(state, store);
-    }
+    let ciphertext =
+        crate::sharing::encrypt_for_channel(state, engine, net, channel_id, &plaintext).await?;
 
     let reply_to = match envelope {
         Envelope::Chat { reply_to, .. } => *reply_to,
@@ -613,15 +563,14 @@ pub async fn encrypt_share_and_send(
 }
 
 // ---------------------------------------------------------------------------
-// Server-side image flow: re-encode → plaintext WebP → POST /attachments/image
+// Image re-encode (before encryption)
 // ---------------------------------------------------------------------------
 
-/// Re-encode an image input as lossy WebP, if it qualifies for the
-/// server-side image flow: png / jpeg / webp / bmp and single-frame gif.
-/// Animated GIFs (more than one frame) return `None` — there is no animated
-/// WebP encoder here, so they keep the encrypted file flow. A decode or
-/// re-encode failure also returns `None`, falling back rather than failing
-/// the send.
+/// Re-encode an image input as lossy WebP, if it qualifies: png / jpeg /
+/// webp / bmp and single-frame gif. Animated GIFs (more than one frame)
+/// return `None` — there is no animated WebP encoder here, so they are sent
+/// as they are. A decode or re-encode failure also returns `None`, falling
+/// back rather than failing the send.
 fn maybe_webp(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::ImageFormat::{Bmp, Gif, Jpeg, Png, WebP};
     match image::guess_format(bytes).ok()? {
@@ -632,7 +581,7 @@ fn maybe_webp(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// GIFs with more than one frame. Conservative on errors: a GIF we cannot
-/// decode is treated as animated (the encrypted flow can always carry it).
+/// decode is treated as animated (and sent as it is).
 fn is_animated_gif(bytes: &[u8]) -> bool {
     use image::AnimationDecoder;
     image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
@@ -672,147 +621,10 @@ fn reencode_webp(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(encoded.to_vec())
 }
 
-/// Random server-side image name, `img_<16 hex chars>.webp` from 8 random
-/// bytes. The original filename never leaves the device on this flow.
-fn random_image_name() -> String {
-    use rand::Rng;
-    let mut b = [0u8; 8];
-    rand::rng().fill_bytes(&mut b);
-    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("img_{hex}.webp")
-}
-
-/// Everything `upload_image_and_send` needs: the re-encoded WebP plus its
-/// send context — [`UploadJob`]'s shape minus the crypto fields (there is
-/// nothing to encrypt client-side on this flow).
-struct ImageUploadJob {
-    me: i64,
-    ch: i64,
-    generation: u64,
-    upload_id: u64,
-    temp: i64,
-    /// Random `img_<hex>.webp`, generated at queue time.
-    name: String,
-    webp: Vec<u8>,
-}
-
-/// POST the raw WebP body to `/attachments/image` — the server validates
-/// the WebP magic, assigns its own name, and stores the bytes; no presigned
-/// PUT. Then wrap an empty-key File envelope in Megolm and POST the message
-/// row exactly like the encrypted flow. The envelope still rides Megolm so
-/// only channel members learn an image was sent; the image BYTES are
-/// server-visible by design (see the module doc's privacy tradeoff).
-async fn upload_image_and_send(
-    state: Arc<Mutex<ClientState>>,
-    store: Arc<Mutex<Store>>,
-    ctx: egui::Context,
-    engine: Arc<Engine>,
-    job: ImageUploadJob,
-) {
-    let ImageUploadJob {
-        me,
-        ch,
-        generation,
-        upload_id,
-        temp,
-        name,
-        webp,
-    } = job;
-
-    set_upload(&state, upload_id, |u| u.phase = UploadPhase::Uploading);
-    ctx.request_repaint();
-
-    let Some(h) = net_handle(&state) else {
-        fail_upload(&state, upload_id, "not connected".into());
-        ctx.request_repaint();
-        return;
-    };
-    if upload_stopped(&state, upload_id, ch, temp) {
-        ctx.request_repaint();
-        return;
-    }
-
-    let att = match h.net.upload_image(&webp).await {
-        Ok(r) => r.attachment,
-        Err(e) => {
-            fail_upload(&state, upload_id, format!("image upload: {e}"));
-            ctx.request_repaint();
-            return;
-        }
-    };
-    if upload_stopped(&state, upload_id, ch, temp) {
-        // Cancelled after the store landed: no message ever references the
-        // object, so it is just an orphan the server never exposes.
-        ctx.request_repaint();
-        return;
-    }
-    if !session_alive(&state, generation) {
-        // Logged out mid-send; the whole MainState (temp row included) is
-        // already gone or about to be.
-        drop_upload(&state, upload_id);
-        return;
-    }
-
-    // Empty key/nonce marks "not client-encrypted" — receivers (and we,
-    // after a restart) skip the decrypt step and decode the stored bytes
-    // directly. `size` is what receivers will actually download: the WebP.
-    let envelope = Envelope::File {
-        name: name.clone(),
-        size: webp.len() as i64,
-        nonce: String::new(),
-        key: String::new(),
-        attachment_id: att.id,
-    };
-
-    // Optimistic row, do_send-style: negative temp id, replaced when the
-    // POST lands.
-    {
-        let optimistic = MessageDto {
-            id: temp,
-            channel_id: ch,
-            sender_id: me,
-            kind: MessageKind::Chat,
-            content: file_row_text(&envelope),
-            reply_to: None,
-            attachment: Some(att.clone()),
-            created_at_ms: now_ms(),
-        };
-        let mut st = guard(&state);
-        if let Some(m) = st.main_mut() {
-            m.messages.entry(ch).or_default().push(optimistic);
-        }
-    }
-
-    set_upload(&state, upload_id, |u| u.phase = UploadPhase::Sending);
-    ctx.request_repaint();
-    match encrypt_share_and_send(
-        &state,
-        &store,
-        &h.net,
-        &engine,
-        ch,
-        &envelope,
-        temp,
-        Some(att.id),
-    )
-    .await
-    {
-        Ok(dto) => {
-            let mut st = guard(&state);
-            if let Some(m) = st.main_mut() {
-                // Same self-decrypt fiction as the encrypted flow: receivers
-                // would have this envelope in file_meta, so we do too.
-                m.file_meta.insert(dto.id, envelope);
-                set_upload_on(m, upload_id, |u| u.phase = UploadPhase::Done);
-            }
-            clear_upload_cancel(upload_id);
-        }
-        Err(e) => {
-            remove_temp(&state, ch, temp);
-            fail_upload(&state, upload_id, e);
-        }
-    }
-    ctx.request_repaint();
+/// `photo.jpg` → `photo.webp`.
+fn webp_name(original: &str) -> String {
+    let stem = original.rsplit_once('.').map_or(original, |(stem, _)| stem);
+    format!("{stem}.webp")
 }
 
 // ---------------------------------------------------------------------------
@@ -883,8 +695,8 @@ fn cache_path(attachment_id: i64) -> Option<PathBuf> {
 }
 
 /// The bytes of an attachment exactly as they sit in object storage —
-/// still-encrypted ciphertext for E2EE files, the server-visible WebP for
-/// server-side images: disk cache first, else a fresh presigned GET (URLs
+/// still-encrypted ciphertext for E2EE files, the plain WebP for
+/// images older clients uploaded unencrypted: disk cache first, else a fresh presigned GET (URLs
 /// expire, so never cache the URL) which then populates the cache. The
 /// cache read/write ride a blocking thread — up to 48 MiB of sync fs has
 /// no business parking an async worker.
@@ -912,8 +724,8 @@ async fn ensure_bytes(net: &Net, attachment_id: i64) -> Result<Vec<u8>, String> 
 
 /// Produce the exportable bytes for an export row: cache/download → (E2EE
 /// attachments only) AES-GCM decrypt on a blocking thread, moving the row
-/// through its Downloading/Decrypting phases as it goes. Server-side images
-/// (`encrypted == false`) return the stored WebP as-is — nothing to
+/// through its Downloading/Decrypting phases as it goes. Unencrypted images
+/// from older clients (no key in the envelope) return the stored WebP as-is — nothing to
 /// decrypt. Returns the ORIGINAL plaintext bytes (kept only in this task's
 /// scope — never in long-lived state).
 async fn materialize(
@@ -1026,8 +838,8 @@ fn decode_thumbnail(
     decode_thumbnail_bytes(&plain, attachment_id)
 }
 
-/// Decode + downscale already-plaintext image bytes (the server-side WebP
-/// flow skips the decrypt step entirely), converting to [`egui::ColorImage`]
+/// Decode + downscale already-plaintext image bytes (an unencrypted
+/// image from an older client skips the decrypt step entirely), converting to [`egui::ColorImage`]
 /// here on the worker instead of on the UI thread.
 fn decode_thumbnail_bytes(plain: &[u8], attachment_id: i64) -> Result<DecodedImage, String> {
     let img = image::load_from_memory(plain).map_err(|e| format!("decode: {e}"))?;
@@ -1081,7 +893,8 @@ pub fn fetch_image(
 ) {
     // Gather handle + engine BEFORE the inflight guard, so an early bail
     // cannot strand a permanent inflight marker. The engine is only needed
-    // for E2EE attachments; server-side images decode without it.
+    // for E2EE attachments; unencrypted images from older clients
+    // decode without it.
     let Some(h) = net_handle(state) else { return };
     let engine = if att.encrypted {
         let Some(e) = guard(state).main().and_then(|m| m.engine.clone()) else {
@@ -1128,7 +941,8 @@ pub fn fetch_image(
                                     engine.as_deref().ok_or("crypto engine unavailable")?;
                                 decode_thumbnail(engine, &stored, &key, &nonce, att_id)
                             } else {
-                                // Server-side image: the stored bytes ARE the image.
+                                // Unencrypted, from an older client: the stored
+                                // bytes ARE the image.
                                 decode_thumbnail_bytes(&stored, att_id)
                             };
                             // Keep the downscaled result for the next load.
@@ -1266,7 +1080,13 @@ pub fn attachment_row(
         return;
     };
     let (key, nonce) = (key.clone(), nonce.clone());
-    let encrypted = att.encrypted;
+    // Only the envelope decides whether the bytes must decrypt; the
+    // server's own flag could pass off other bytes as the file.
+    let encrypted = !key.is_empty();
+    let att = &AttachmentMeta {
+        encrypted,
+        ..att.clone()
+    };
     let shown = format!("📎 {name} ({})", human_size(*size));
 
     // Chip line: icon, name, size, actions — always.
@@ -1278,7 +1098,7 @@ pub fn attachment_row(
                 rt,
                 ctx,
                 att.id,
-                att.name.clone(),
+                sanitize_filename(name),
                 encrypted,
                 &key,
                 &nonce,
@@ -1290,7 +1110,7 @@ pub fn attachment_row(
                 rt,
                 ctx,
                 att.id,
-                att.name.clone(),
+                sanitize_filename(name),
                 encrypted,
                 &key,
                 &nonce,
@@ -1362,8 +1182,7 @@ struct Popup {
     msg_id: i64,
     att_id: i64,
     name: String,
-    /// Empty key marks the server-side image flow (nothing to decrypt —
-    /// see upload_image_and_send).
+    /// Empty for an unencrypted image from an older client.
     key: String,
     nonce: String,
     encrypted: bool,
@@ -1540,7 +1359,7 @@ pub fn image_popup(
                         rt,
                         ui.ctx(),
                         att_id,
-                        name.clone(),
+                        sanitize_filename(name),
                         encrypted,
                         key,
                         nonce,
@@ -1552,7 +1371,7 @@ pub fn image_popup(
                         rt,
                         ui.ctx(),
                         att_id,
-                        name.clone(),
+                        sanitize_filename(name),
                         encrypted,
                         key,
                         nonce,
@@ -2072,23 +1891,11 @@ mod tests {
     }
 
     #[test]
-    fn random_image_names_are_opaque_webp() {
-        let a = random_image_name();
-        let b = random_image_name();
-        assert_ne!(a, b, "8 random bytes must not repeat");
-        for n in [a, b] {
-            let hex = n
-                .strip_prefix("img_")
-                .unwrap()
-                .strip_suffix(".webp")
-                .unwrap();
-            assert_eq!(hex.len(), 16, "16 hex chars: {n}");
-            assert!(
-                hex.chars()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-                "lowercase hex only: {n}"
-            );
-        }
+    fn reencoded_images_keep_their_stem() {
+        assert_eq!(webp_name("cat.png"), "cat.webp");
+        assert_eq!(webp_name("a.b.jpeg"), "a.b.webp");
+        assert_eq!(webp_name("noext"), "noext.webp");
+        assert!(is_image_name(&webp_name("cat.png")));
     }
 
     #[test]
@@ -2104,8 +1911,7 @@ mod tests {
             .write_image(img.as_bytes(), 4, 4, image::ExtendedColorType::Rgb8)
             .unwrap();
         let webp_bytes = maybe_webp(&png).expect("png qualifies for the image flow");
-        // RIFF container header at 0..4, WEBP magic at 8..12 — what the
-        // server will validate on POST /attachments/image.
+        // RIFF container header at 0..4, WEBP magic at 8..12.
         assert_eq!(&webp_bytes[0..4], b"RIFF");
         assert_eq!(&webp_bytes[8..12], b"WEBP");
         // (WebP may legitimately exceed the PNG for tiny inputs; the
@@ -2144,7 +1950,7 @@ mod tests {
     }
 
     #[test]
-    fn animated_gifs_keep_the_encrypted_flow_but_single_frames_convert() {
+    fn animated_gifs_are_kept_but_single_frames_convert() {
         let frame = |r: u8| {
             image::Frame::new(image::RgbaImage::from_pixel(
                 4,
@@ -2159,7 +1965,7 @@ mod tests {
         assert!(is_animated_gif(&animated));
         assert!(
             maybe_webp(&animated).is_none(),
-            "animated gif falls back to the E2EE flow"
+            "an animated gif is sent as it is"
         );
 
         let mut single = Vec::new();

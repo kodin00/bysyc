@@ -65,6 +65,36 @@ pub(crate) fn parse_identity_key(b64: &str) -> anyhow::Result<Curve25519PublicKe
         .map_err(|e| anyhow::anyhow!("invalid base64 Curve25519 identity key: {e}"))
 }
 
+/// The Identity Key a transported prekey message claims to come from, if the
+/// ciphertext is one. The claim is only authenticated once the message
+/// decrypts; callers use it to tell "different identity" from "damaged".
+pub fn prekey_identity(ciphertext_b64: &str) -> Option<String> {
+    match olm_message_from_b64(ciphertext_b64).ok()? {
+        OlmMessage::PreKey(m) => Some(m.identity_key().to_base64()),
+        OlmMessage::Normal(_) => None,
+    }
+}
+
+/// Start a new session once this many messages went out unanswered: vodozemac
+/// refuses a gap of more than 2000 skipped messages in one chain, and call
+/// signals to an offline peer are dropped rather than queued.
+pub(crate) const MAX_UNANSWERED: u32 = 1000;
+/// Sessions kept per peer; the oldest is dropped beyond this.
+pub(crate) const MAX_SESSIONS_PER_PEER: usize = 5;
+
+/// A live Olm session together with the Identity Key it was established
+/// with. A session never serves any other identity.
+pub(crate) struct PeerSession {
+    pub session: Session,
+    /// Empty for a session from before identities were tracked that we opened
+    /// ourselves (vodozemac only remembers the initiator's identity). Such a
+    /// session is not used to encrypt until the peer has used it, which binds
+    /// it to the identity pinned then.
+    pub identity: String,
+    /// Messages sent since the peer last answered on this session.
+    pub unanswered: u32,
+}
+
 /// One persisted Olm session: which peer it talks to, its id (for
 /// diagnostics and dedup), and the encrypted pickle string.
 #[derive(Serialize, Deserialize)]
@@ -75,27 +105,50 @@ pub(crate) struct OlmSessionRecord {
     pub session_id: String,
     /// `SessionPickle::encrypt(pickle_key)` output.
     pub pickle: String,
+    /// See [`PeerSession::identity`]; `None` in records written before
+    /// identities were pinned.
+    #[serde(default)]
+    pub identity: Option<String>,
+    /// See [`PeerSession::unanswered`].
+    #[serde(default)]
+    pub unanswered: u32,
 }
 
-/// Unpickle a session record into a live [`Session`].
+/// Unpickle a session record.
 pub(crate) fn session_from_record(
     record: &OlmSessionRecord,
     key: &[u8; 32],
-) -> anyhow::Result<Session> {
+    own_identity: &str,
+) -> anyhow::Result<PeerSession> {
     let pickle = SessionPickle::from_encrypted(&record.pickle, key)
         .map_err(|e| anyhow::anyhow!("failed to decrypt olm session pickle: {e}"))?;
-    Ok(Session::from_pickle(pickle))
+    let session = Session::from_pickle(pickle);
+    let identity = record.identity.clone().unwrap_or_else(|| {
+        let initiator = session.session_keys().identity_key.to_base64();
+        if initiator == own_identity {
+            String::new()
+        } else {
+            initiator
+        }
+    });
+    Ok(PeerSession {
+        session,
+        identity,
+        unanswered: record.unanswered,
+    })
 }
 
-/// Pickle a live [`Session`] into a storable record.
+/// Pickle a live session into a storable record.
 pub(crate) fn session_to_record(
     peer_id: i64,
-    session: &Session,
+    peer: &PeerSession,
     key: &[u8; 32],
 ) -> OlmSessionRecord {
     OlmSessionRecord {
         peer_id,
-        session_id: session.session_id(),
-        pickle: session.pickle().encrypt(key),
+        session_id: peer.session.session_id(),
+        pickle: peer.session.pickle().encrypt(key),
+        identity: Some(peer.identity.clone()),
+        unanswered: peer.unanswered,
     }
 }
