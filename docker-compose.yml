@@ -39,7 +39,7 @@ services:
 
   redis:
     <<: *hardening
-    image: redis:7.4.12-alpine
+    image: redis:8.12.2-alpine
     user: redis
     # The password goes in over stdin, so it never shows up in a process list.
     # Session tokens live here; the image's /data volume keeps the snapshots.
