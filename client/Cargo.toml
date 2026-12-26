@@ -7,6 +7,9 @@ publish = false
 [dependencies]
 bysyc-common = { workspace = true }
 eframe = "0.37"
+# Only for the feature: since 0.37 the bundled emoji/symbol fonts are opt-in,
+# and without it no font family lists the NotoEmoji slot app.rs replaces.
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 egui_extras = { version = "0.37", features = ["image", "svg"] }
 image = { version = "0.25", features = ["png", "jpeg", "gif", "webp"] }
 webp = { version = "0.3", default-features = false }
