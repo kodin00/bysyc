@@ -136,7 +136,7 @@ pub struct UiState {
 }
 
 impl UiState {
-    fn new(call_id: i64, kind: CallKind) -> Self {
+    pub(super) fn new(call_id: i64, kind: CallKind) -> Self {
         UiState {
             call_id,
             kind,
@@ -1867,6 +1867,22 @@ mod tests {
         let mut out = Vec::new();
         core.apply_roster(std::slice::from_ref(&c), &mut out);
         assert!(core.ended());
+    }
+
+    /// Both press "Call" before either offer arrives, whoever is quicker.
+    #[test]
+    fn calling_each_other_at_once_connects() {
+        for (id_a, id_b) in [(1, 2), (2, 1)] {
+            let (a, b) = (account(id_a, "a"), account(id_b, "b"));
+            let mut p = Pair::new(id_a, id_b);
+            p.a.start_private(&b, true, &mut p.pending_ab);
+            p.b.start_private(&a, true, &mut p.pending_ba);
+            p.connect();
+            let late = p.t0 + NO_ANSWER_TIMEOUT + Duration::from_secs(5);
+            p.a.drive(late, &mut |_, _, _| {});
+            p.b.drive(late, &mut |_, _, _| {});
+            assert!(!p.a.ended() && !p.b.ended());
+        }
     }
 
     #[test]

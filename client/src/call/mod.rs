@@ -98,9 +98,13 @@ pub fn live_call() -> Option<LiveCall> {
     })
 }
 
-/// The pending incoming-call prompt, if any (cloned; cheap).
+/// The pending incoming-call prompt, if any (cloned; cheap). None is shown
+/// during another call.
 pub fn incoming_call() -> Option<Incoming> {
     let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+    if reg.active.is_some() {
+        return None;
+    }
     reg.incoming.as_ref().map(|i| Incoming {
         from: i.from.clone(),
         call_id: i.call_id,
@@ -125,8 +129,8 @@ fn replace_session(cfg: SessionConfig, ws_generation: u64) {
         });
         // Old engine thread winds down on its own (channel drops below).
     }
-    reg.incoming = None;
     let call_id = cfg.call_id;
+    reg.incoming.take_if(|i| i.call_id == call_id);
     let handle = engine::spawn_session(cfg);
     for early in std::mem::take(&mut reg.early) {
         if early.call_id == call_id && early.arrived.elapsed() < EARLY_CANDIDATE_TTL {
@@ -146,10 +150,13 @@ fn replace_session(cfg: SessionConfig, ws_generation: u64) {
 fn teardown(state: &Arc<Mutex<ClientState>>, rt: &tokio::runtime::Handle, send_voice_leave: bool) {
     let incoming = {
         let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(active) = reg.active.take() {
-            active.handle.send(SessionCmd::Leave);
+        match reg.active.take() {
+            Some(active) => {
+                active.handle.send(SessionCmd::Leave);
+                None // whoever is still ringing gets their prompt now
+            }
+            None => reg.incoming.take(),
         }
-        reg.incoming.take()
     };
     if send_voice_leave && let Some(net) = current_net(state) {
         if let Some(incoming) = incoming {
@@ -285,7 +292,35 @@ pub fn leave_active_call(state: &Arc<Mutex<ClientState>>, rt: &tokio::runtime::H
     teardown(state, rt, true);
 }
 
-/// Start a private 1:1 call with a friend inside DM channel `dm_channel_id`.
+/// What pressing "Call" amounts to.
+#[derive(Debug, PartialEq)]
+enum Dial {
+    /// We are in that call.
+    Nothing,
+    /// They are calling us: a second offer could leave both waiting for an
+    /// answer.
+    Accept,
+    Start,
+}
+
+impl Registry {
+    fn dial(&self, call_id: i64, peer: i64) -> Dial {
+        let live = |a: &Active| {
+            a.handle.ui.call_id == call_id && !a.handle.ui.finished.load(Ordering::Relaxed)
+        };
+        let ringing = |i: &Incoming| i.call_id == call_id && i.from.id == peer;
+        if self.active.as_ref().is_some_and(live) {
+            Dial::Nothing
+        } else if self.incoming.as_ref().is_some_and(ringing) {
+            Dial::Accept
+        } else {
+            Dial::Start
+        }
+    }
+}
+
+/// Start a private 1:1 call with a friend inside DM channel `dm_channel_id`,
+/// or take the one they are just calling us with.
 pub fn start_private_call(
     state: &Arc<Mutex<ClientState>>,
     rt: &tokio::runtime::Handle,
@@ -318,15 +353,23 @@ pub fn start_private_call(
     let ws_generation = st.ws_generation;
     drop(st);
 
+    let dial = {
+        let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+        reg.dial(dm_channel_id, peer.id)
+    };
+    match dial {
+        Dial::Nothing => return,
+        Dial::Accept => return accept_incoming(state, rt),
+        Dial::Start => {}
+    }
     replace_session(
         SessionConfig {
             call_id: dm_channel_id,
             kind: CallKind::Private,
             me_id,
             private_peer: Some(peer),
-            // We dial: we offer (the id rule makes this consistent when the
-            // peer also clicks; the engine's glare resolution covers the
-            // simultaneous case either way).
+            // We dial: we offer. If the peer does the same before our offer
+            // reaches them, the engine settles on one of the two.
             auto_offer_private: true,
             initial_offer: None,
             rejoin: false,
@@ -345,7 +388,8 @@ pub fn start_private_call(
 // Incoming-call prompt (driven by the overlay)
 // ---------------------------------------------------------------------------
 
-/// Accept the pending incoming call (overlay Accept button).
+/// Accept the pending incoming call (overlay Accept button), leaving the one
+/// we are in.
 pub fn accept_incoming(state: &Arc<Mutex<ClientState>>, rt: &tokio::runtime::Handle) {
     let st = state.lock().unwrap_or_else(|p| p.into_inner());
     if !st.is_logged_in() {
@@ -362,24 +406,19 @@ pub fn accept_incoming(state: &Arc<Mutex<ClientState>>, rt: &tokio::runtime::Han
     let ws_generation = st.ws_generation;
     drop(st);
 
-    let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-    let Some(incoming) = reg.incoming.take() else {
-        return;
+    let incoming = {
+        let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+        reg.incoming.take()
     };
-    if reg.active.is_some() {
-        // Already in a call; decline instead of two sessions.
-        drop(reg);
-        hang_up(state, rt, &net, &incoming);
-        return;
-    }
-    drop(reg);
-
-    let Incoming {
+    let Some(Incoming {
         from,
         call_id,
         sdp,
         arrived: _,
-    } = incoming;
+    }) = incoming
+    else {
+        return;
+    };
     let from_id = from.id;
     replace_session(
         SessionConfig {
@@ -440,7 +479,9 @@ pub fn route_signal(signal: IncomingSignal, state: &Arc<Mutex<ClientState>>) {
     // No (or different) live session for this call.
     match kind {
         CallSignalKind::Offer { sdp } => {
-            if reg.active.is_none() && reg.incoming.is_none() {
+            // One at a time, but a caller who starts over gets a fresh ring.
+            let taken = |i: &Incoming| (i.call_id, i.from.id) != (call_id, from);
+            if !reg.incoming.as_ref().is_some_and(taken) {
                 let from_name = {
                     let st = guard(state);
                     let Some(m) = st.main() else { return };
@@ -639,10 +680,44 @@ mod tests {
         );
         assert_eq!(early(), MAX_EARLY_CANDIDATES);
 
+        // Calling them back takes their call; anyone else gets a new one.
+        let dial = |call_id, peer| registry().lock().unwrap().dial(call_id, peer);
+        assert_eq!(dial(200, 2), Dial::Accept);
+        assert_eq!(dial(201, 3), Dial::Start);
+
         route(3, 200, CallSignalKind::Hangup);
         assert!(incoming_call().is_some(), "not their call");
         route(2, 200, CallSignalKind::Hangup);
         assert!(incoming_call().is_none());
         assert_eq!(early(), 0);
+        assert_eq!(dial(200, 2), Dial::Start);
+
+        // A voice channel, and the gateway connection is replaced: neither
+        // the emptied participant list nor one without us ends it.
+        let (cmd, commands) = std::sync::mpsc::channel();
+        let ui = Arc::new(engine::UiState::new(102, CallKind::Channel));
+        registry().lock().unwrap().active = Some(Active {
+            handle: SessionHandle { cmd, ui },
+            roster_fp: vec![1, 2],
+        });
+        guard(&state).main_mut().unwrap().voice.clear();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        sync_roster(&state);
+        teardown_if_disconnected(&state, rt.handle());
+        teardown_if_finished(&state, rt.handle());
+        assert!(commands.try_recv().is_err());
+        assert_eq!(live_call().map(|c| c.call_id), Some(102));
+        assert_eq!(dial(102, 2), Dial::Nothing);
+
+        // A friend rings meanwhile: calling them takes that call, and the
+        // prompt shows once we have left ours.
+        route(2, 200, offer());
+        assert!(incoming_call().is_none());
+        assert_eq!(dial(200, 2), Dial::Accept);
+        leave_active_call(&state, rt.handle());
+        assert!(matches!(commands.try_recv(), Ok(SessionCmd::Leave)));
+        assert_eq!(incoming_call().map(|i| i.call_id), Some(200));
+        decline_incoming(&state, rt.handle());
+        assert!(incoming_call().is_none());
     }
 }
