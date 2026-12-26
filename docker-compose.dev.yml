@@ -1,0 +1,16 @@
+# Host-side development: the backing services on loopback, for a bysyc-server
+# running outside Docker (mise run infra-up, then mise run dev-server).
+# 15432/16379 rather than the defaults, to stay clear of local installs.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:15432:5432"
+  redis:
+    ports:
+      - "127.0.0.1:16379:6379"
+
+networks:
+  db:
+    internal: false
+  cache:
+    internal: false

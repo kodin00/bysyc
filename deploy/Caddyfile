@@ -1,0 +1,25 @@
+# Reverse proxy for a public Instance: TLS, the API and WebSocket gateway, and
+# attachment transfers. Put your domain on the first line (or in BYSYC_DOMAIN);
+# .env then needs S3_PUBLIC_ENDPOINT=https://<domain> and TRUSTED_PROXY_HOPS=1.
+{$BYSYC_DOMAIN:bysyc.example.com} {
+	# Presigned attachment URLs go to the S3 gateway: only object paths in the
+	# bucket, only with a signature. The gateway checks that signature against
+	# the Host header, which reverse_proxy passes on unchanged; don't rewrite it.
+	@attachments {
+		method GET HEAD PUT
+		path /{$S3_BUCKET:bysyc}/att/*
+		query X-Amz-Signature=*
+	}
+	handle @attachments {
+		# Uploads are untrusted bytes; never let a browser render them.
+		header >Content-Disposition attachment
+		header >X-Content-Type-Options nosniff
+		reverse_proxy {$BYSYC_S3_UPSTREAM:127.0.0.1:8333}
+	}
+
+	# Everything else is bysyc-server. Caddy sets X-Forwarded-For to the
+	# client's address, dropping whatever the client sent.
+	handle {
+		reverse_proxy {$BYSYC_SERVER_UPSTREAM:127.0.0.1:8080}
+	}
+}
