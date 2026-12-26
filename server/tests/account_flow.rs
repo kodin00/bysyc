@@ -7,8 +7,8 @@ use base64::Engine as _;
 use bysyc_common::PROTOCOL_VERSION;
 use bysyc_server::{AuthLimits, boot, bootstrap, passwd, session};
 use common::{
-    Gateway, IDENTITY_KEY, account, befriend, call, dm, guild, login, mint_invite, setup,
-    setup_fresh, setup_with, sign_in, unique_name,
+    Gateway, IDENTITY_KEY, account, befriend, call, dm, guild, lock_waiters, login, mint_invite,
+    setup, setup_fresh, setup_with, sign_in, unique_name,
 };
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -64,16 +64,7 @@ async fn simultaneous_first_registrations_make_one_admin() {
             call("POST", url, "", Some(body)).await
         });
     }
-    let waiting = "SELECT COUNT(*) FROM pg_stat_activity \
-                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
-    while sqlx::query_scalar::<_, i64>(waiting)
-        .fetch_one(&gate)
-        .await
-        .expect("waiting")
-        < 3
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    lock_waiters(&gate, 3).await;
     held.commit().await.expect("release");
     let admins = registrations
         .join_all()
@@ -429,4 +420,34 @@ async fn second_sign_in_takes_over() {
     };
     assert_eq!(call("POST", url.clone(), &a.token, body()).await.0, 401);
     assert_eq!(call("POST", url, &token, body()).await.0, 200);
+}
+
+/// A device that is being replaced cannot put its identity key back, even when
+/// its request was already under way.
+#[tokio::test]
+async fn a_replaced_device_cannot_set_the_identity() {
+    let h = setup().await;
+    let a = account(&h.state, "swap").await;
+    let mut held = h.state.pg.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE")
+        .bind(a.id)
+        .execute(&mut *held)
+        .await
+        .expect("lock");
+    let url = format!("{}/keys/identity", h.base_url);
+    let body = json!({"identity_key": key(1)});
+    let old = tokio::spawn({
+        let token = a.token.clone();
+        async move { call("PUT", url, &token, Some(body)).await.0 }
+    });
+    lock_waiters(&h.state.pg, 1).await;
+    sign_in(&h.state, a.id, &a.username).await;
+    held.commit().await.expect("release");
+    assert_eq!(old.await.expect("request"), 401);
+    let stored: String = sqlx::query_scalar("SELECT identity_key FROM accounts WHERE id = $1")
+        .bind(a.id)
+        .fetch_one(&h.state.pg)
+        .await
+        .expect("key");
+    assert_eq!(stored, IDENTITY_KEY);
 }
