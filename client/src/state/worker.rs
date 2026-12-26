@@ -266,10 +266,10 @@ impl CryptoWorker {
         // The WS receive loop batches raw inserts; this job can beat the
         // batch to the store. Put the row in first — INSERT OR IGNORE keeps
         // this a no-op when the batch already flushed, and never clobbers a
-        // plaintext another path stored.
+        // plaintext another path stored. The batch moves the channel's mark.
         {
             let s = guard(&self.store);
-            let _ = s.insert_message_page(std::slice::from_ref(&dto));
+            let _ = s.append_message(&dto);
         }
         let mut file = None;
         let mut deleted = None;

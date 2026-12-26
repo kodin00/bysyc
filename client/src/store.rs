@@ -567,10 +567,10 @@ impl Store {
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL)";
 
     /// Persist a server-confirmed message (optimistic temps are never
-    /// persisted). Re-inserting the same id is a no-op.
+    /// persisted). Re-inserting the same id is a no-op. Says nothing about
+    /// what may be missing below it ([`Store::insert_live`]).
     pub fn append_message(&self, m: &MessageDto) -> Result<(), String> {
-        self.insert_message_page(std::slice::from_ref(m))
-            .map(|_| ())
+        self.insert_live(std::slice::from_ref(m), &HashSet::new())
             .map_err(|e| format!("messages: {e}"))
     }
 
@@ -619,13 +619,14 @@ impl Store {
 
     /// Insert messages the gateway pushed. In the channels of `synced` they
     /// continue known history, so the mark moves along; elsewhere something
-    /// may still be missing below them.
+    /// may still be missing below them, also in a channel without a mark.
     pub fn insert_live(&self, dtos: &[MessageDto], synced: &HashSet<i64>) -> rusqlite::Result<()> {
         let conn = guard(&self.write);
         let tx = conn.unchecked_transaction()?;
         Self::insert_rows(&conn, dtos)?;
-        for m in dtos.iter().filter(|m| synced.contains(&m.channel_id)) {
-            Self::raise_mark(&conn, m.channel_id, m.id)?;
+        for m in dtos {
+            let proven = synced.contains(&m.channel_id);
+            Self::raise_mark(&conn, m.channel_id, if proven { m.id } else { 0 })?;
         }
         tx.commit()
     }
@@ -1248,6 +1249,17 @@ mod tests {
         assert_eq!(done.fresh, vec![(3, 7), (4, 7)]);
         assert_eq!((done.synced_to, done.floor), (Some(2), None));
         assert_eq!(visible(&s), vec![1, 2, 3, 4, 5]);
+    }
+
+    /// First heard of by a live message: 1 to 4 may have come before it.
+    #[test]
+    fn a_live_message_alone_does_not_mark_a_channel_as_synced() {
+        let s = tmp_store("hist-new");
+        s.append_message(&msg(5, 10)).unwrap();
+        s.insert_live(&[msg(5, 10)], &HashSet::new()).unwrap();
+        s.mark_unsynced_channels().unwrap(); // the next connect
+        let done = commit(&s, None, &page(4..=6, true));
+        assert_eq!((done.synced_to, done.floor), (Some(0), Some(4)));
     }
 
     #[test]

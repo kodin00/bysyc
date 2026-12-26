@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use bysyc_common::protocol::{CallSignalKind, MessageKind, WsServerBody, WsServerMsg};
+use bysyc_common::protocol::{CallSignalKind, ChannelKind, MessageKind, WsServerBody, WsServerMsg};
 use eframe::egui::Context;
 
 use crate::crypto::{Engine, Envelope, MegolmError};
@@ -314,7 +314,12 @@ pub fn apply_server_msg(
         WsServerBody::Message(dto) => {
             // v1 has no chat-routed control payloads; drop those, stage the
             // rest — the worker decrypts, persists and publishes the row.
-            if dto.kind != MessageKind::Control && st.main().is_some() {
+            if dto.kind != MessageKind::Control
+                && let Some(m) = st.main_mut()
+            {
+                if m.channel_peer_ids(dto.channel_id).is_none() {
+                    m.history.look_up(dto.channel_id);
+                }
                 jobs.push(CryptoJob::Chat { generation, dto });
             }
         }
@@ -386,12 +391,21 @@ pub fn apply_server_msg(
         WsServerBody::FriendRemoved { account_id } => {
             if let Some(m) = st.main_mut() {
                 m.friends.retain(|a| a.id != account_id);
-                m.dms.retain(|d| d.peer.id != account_id);
+                for gone in m.dms.extract_if(.., |d| d.peer.id == account_id) {
+                    m.history.retract(gone.channel.id);
+                }
                 m.online.remove(&account_id);
             }
         }
         WsServerBody::GuildJoined { guild } => {
             if let Some(m) = st.main_mut() {
+                for c in guild
+                    .channels
+                    .iter()
+                    .filter(|c| c.kind == ChannelKind::Text)
+                {
+                    m.history.announce(c.id, false);
+                }
                 m.upsert_guild(guild);
                 // Session shares for its channels may already be here.
                 jobs.push(CryptoJob::Mailbox {
@@ -400,12 +414,35 @@ pub fn apply_server_msg(
                 });
             }
         }
+        WsServerBody::DmOpened { dm } => {
+            if let Some(m) = st.main_mut() {
+                m.learn_identity(dm.peer.id, &dm.peer.identity_key);
+                if dm.peer.online {
+                    m.online.insert(dm.peer.id);
+                }
+                m.history.announce(dm.channel.id, true);
+                if !m.dms.iter().any(|d| d.channel.id == dm.channel.id) {
+                    m.dms.push(dm);
+                    m.recipients_changed = true;
+                    // Session shares for it may already be here.
+                    jobs.push(CryptoJob::Mailbox {
+                        generation,
+                        items: vec![],
+                    });
+                }
+            }
+        }
         WsServerBody::ChannelCreated { guild_id, channel } => {
             if let Some(m) = st.main_mut()
                 && let Some(g) = m.guilds.iter_mut().find(|g| g.id == guild_id)
-                && !g.channels.iter().any(|c| c.id == channel.id)
             {
-                g.channels.push(channel);
+                // Our own request may have listed it already.
+                if channel.kind == ChannelKind::Text {
+                    m.history.announce(channel.id, true);
+                }
+                if !g.channels.iter().any(|c| c.id == channel.id) {
+                    g.channels.push(channel);
+                }
             }
         }
         WsServerBody::ChannelDeleted {
@@ -413,6 +450,7 @@ pub fn apply_server_msg(
             channel_id,
         } => {
             if let Some(m) = st.main_mut() {
+                m.history.retract(channel_id);
                 for g in &mut m.guilds {
                     g.channels.retain(|c| c.id != channel_id);
                 }
@@ -448,7 +486,11 @@ pub fn apply_server_msg(
         } => {
             if let Some(m) = st.main_mut() {
                 if account_id == m.account.id {
-                    m.guilds.retain(|g| g.id != guild_id);
+                    for left in m.guilds.extract_if(.., |g| g.id == guild_id) {
+                        for c in left.channels {
+                            m.history.retract(c.id);
+                        }
+                    }
                     m.guild_members.remove(&guild_id);
                     m.validate_selection();
                 } else {

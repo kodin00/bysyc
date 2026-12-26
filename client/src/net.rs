@@ -63,7 +63,7 @@ use bysyc_common::protocol::{
     DownloadUrlResponse, ErrorCode, FriendList, GuildInfo, GuildInviteDto, JoinGuildRequest,
     LoginRequest, MailboxItem, MessageDto, MessagePage, OpenDmRequest, OtkCountResponse,
     RegisterRequest, SendMessageRequest, TokenResponse, TurnInfo, UploadOtkRequest, WsClientBody,
-    WsClientMsg, WsServerBody, decode_ws_server_msg, encode_ws_client_msg,
+    WsClientMsg, WsServerBody, WsServerMsg, decode_ws_server_msg, encode_ws_client_msg,
 };
 use eframe::egui::Context;
 use futures_util::{SinkExt, StreamExt};
@@ -71,7 +71,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite;
 
 use crate::crypto::Engine;
-use crate::history::History;
+use crate::history::{Caught, History, visible_channels};
 use crate::state::{ClientState, Phase, apply_server_msg, guard};
 use crate::store::Store;
 
@@ -695,18 +695,45 @@ async fn keep_keys_published(
 /// the WS loop.
 pub fn drain_followups(
     state: &Arc<Mutex<ClientState>>,
-    _store: &Arc<Mutex<Store>>,
+    store: &Arc<Mutex<Store>>,
+    ctx: &Context,
     handle: &NetHandle,
 ) {
-    let (acks, recipients_changed, just_connected) = {
+    let (acks, recipients_changed, just_connected, connection, announced, unlisted, session) = {
         let mut st = guard(state);
+        let session = st.ws_generation;
         let Some(m) = st.main_mut() else { return };
         (
             std::mem::take(&mut m.outbox_acks),
             std::mem::take(&mut m.recipients_changed),
             std::mem::take(&mut m.just_connected),
+            m.history.connection,
+            std::mem::take(&mut m.history.announced),
+            std::mem::take(&mut m.history.unlisted),
+            session,
         )
     };
+    if let Some(connection) = connection {
+        let history = History {
+            state: Arc::clone(state),
+            store: Arc::clone(store),
+            ctx: ctx.clone(),
+            net: handle.net.clone(),
+        };
+        for (channel, news) in announced {
+            tokio::spawn(history.clone().catch_up(connection, vec![channel], !news));
+        }
+    }
+    if !unlisted.is_empty() {
+        tokio::spawn(find_dms(
+            Arc::clone(state),
+            Arc::clone(store),
+            ctx.clone(),
+            handle.clone(),
+            session,
+            unlisted,
+        ));
+    }
     if !acks.is_empty() {
         let _ = handle.out.try_send(WsClientMsg {
             id: next_msg_id(),
@@ -723,6 +750,38 @@ pub fn drain_followups(
             handle.net.clone(),
         ));
     }
+}
+
+/// Messages arrived in `channels`, which are in none of our lists: if they
+/// are DMs, take them up as if the Instance had announced them.
+async fn find_dms(
+    state: Arc<Mutex<ClientState>>,
+    store: Arc<Mutex<Store>>,
+    ctx: Context,
+    handle: NetHandle,
+    session: u64,
+    channels: Vec<i64>,
+) {
+    let found = handle.net.dms().await;
+    if !alive(&state, session) {
+        return;
+    }
+    let dms = match found {
+        Ok(dms) => dms,
+        Err(e) => {
+            eprintln!("bysyc: looking up a new DM failed: {e}");
+            if let Some(m) = guard(&state).main_mut() {
+                // The next message there asks again.
+                m.history.looked_up.retain(|c| !channels.contains(c));
+            }
+            return;
+        }
+    };
+    for dm in dms.into_iter().filter(|d| channels.contains(&d.channel.id)) {
+        let body = WsServerBody::DmOpened { dm };
+        apply_server_msg(&state, &store, &ctx, WsServerMsg { body });
+    }
+    drain_followups(&state, &store, &ctx, &handle);
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,14 +1214,15 @@ pub async fn run_ws(
                                                     apply_server_msg(&state, &store, &ctx, msg);
                                                     let connection =
                                                         CONNECTION.fetch_add(1, Ordering::Relaxed);
+                                                    let mut channels = Vec::new();
                                                     if let Some(m) = guard(&state).main_mut() {
                                                         m.net = Some(handle.clone());
-                                                        m.history.connection = Some(connection);
-                                                        m.history.channels.clear();
-                                                        m.history.deleted.clear();
+                                                        channels = visible_channels(m);
+                                                        m.history =
+                                                            Caught::connected(connection, channels.clone());
                                                     }
                                                     save_world(&state, &store, &mut saved_world);
-                                                    drain_followups(&state, &store, &handle);
+                                                    drain_followups(&state, &store, &ctx, &handle);
                                                     let history = History {
                                                         state: Arc::clone(&state),
                                                         store: Arc::clone(&store),
@@ -1171,7 +1231,7 @@ pub async fn run_ws(
                                                     };
                                                     tasks.clear();
                                                     tasks.push(AbortOnDrop(tokio::spawn(
-                                                        history.catch_up(connection, new_device),
+                                                        history.catch_up(connection, channels, new_device),
                                                     )));
                                                     tasks.push(AbortOnDrop(tokio::spawn(
                                                         keep_keys_published(
@@ -1210,7 +1270,7 @@ pub async fn run_ws(
                                                         claimed.notify_one();
                                                     }
                                                     apply_server_msg(&state, &store, &ctx, msg);
-                                                    drain_followups(&state, &store, &handle);
+                                                    drain_followups(&state, &store, &ctx, &handle);
                                                 }
                                                 if !alive(&state, generation) {
                                                     flush_pending(&state, &store, &mut pending);

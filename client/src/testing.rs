@@ -64,15 +64,37 @@ pub async fn eventually(what: &str, done: impl Fn() -> bool) {
 }
 
 pub fn message(id: i64) -> MessageDto {
+    message_in(DM, id)
+}
+
+pub fn message_in(channel_id: i64, id: i64) -> MessageDto {
     MessageDto {
         id,
-        channel_id: DM,
+        channel_id,
         sender_id: PEER,
         kind: MessageKind::Chat,
         content: "ciphertext".into(),
         reply_to: None,
         attachment: None,
         created_at_ms: id,
+    }
+}
+
+/// A DM with the account `peer`.
+pub fn dm(id: i64, peer: i64) -> DmChannel {
+    DmChannel {
+        channel: ChannelInfo {
+            id,
+            guild_id: None,
+            kind: ChannelKind::Dm,
+            name: "dm".into(),
+        },
+        peer: AccountBrief {
+            id: peer,
+            username: format!("peer{peer}"),
+            identity_key: String::new(),
+            online: false,
+        },
     }
 }
 
@@ -86,6 +108,8 @@ enum Push {
 #[derive(Default)]
 pub struct Facts {
     pub messages: BTreeMap<i64, MessageDto>,
+    /// DMs besides [`DM`].
+    pub dms: Vec<DmChannel>,
     /// Token of the one valid session.
     pub token: Option<String>,
     pub identity: Option<String>,
@@ -165,21 +189,27 @@ impl Stub {
 
     /// Store a Message and deliver it to the connected client.
     pub fn say(&self, id: i64) {
-        self.facts().messages.insert(id, message(id));
-        self.push(Push::Msg(Box::new(WsServerMsg {
-            body: WsServerBody::Message(message(id)),
-        })));
+        self.say_in(DM, id);
+    }
+
+    pub fn say_in(&self, channel: i64, id: i64) {
+        let dto = message_in(channel, id);
+        self.facts().messages.insert(id, dto.clone());
+        self.send(WsServerBody::Message(dto));
+    }
+
+    /// Push an event to the connected client.
+    pub fn send(&self, body: WsServerBody) {
+        self.push(Push::Msg(Box::new(WsServerMsg { body })));
     }
 
     /// Delete a Message and tell the connected client.
     pub fn delete(&self, id: i64) {
         self.facts().messages.remove(&id);
-        self.push(Push::Msg(Box::new(WsServerMsg {
-            body: WsServerBody::MessageDeleted {
-                channel_id: DM,
-                message_id: id,
-            },
-        })));
+        self.send(WsServerBody::MessageDeleted {
+            channel_id: DM,
+            message_id: id,
+        });
     }
 
     pub fn close(&self, code: u16) {
@@ -295,10 +325,19 @@ async fn rest(
             facts.otks.extend(request.one_time_keys);
             StatusCode::NO_CONTENT.into_response()
         }
-        ("GET", "/channels/10/messages") => {
+        ("GET", "/dms") => {
+            axum::Json([vec![dm(DM, PEER)], facts.dms.clone()].concat()).into_response()
+        }
+        ("GET", path) if path.starts_with("/channels/") => {
+            let channel: i64 = path.split('/').nth(2).unwrap().parse().unwrap();
             let limit: usize = query["limit"].parse().unwrap();
             let before = query.get("before").map_or(i64::MAX, |b| b.parse().unwrap());
-            let older: Vec<_> = facts.messages.range(..before).map(|(_, m)| m).collect();
+            let older: Vec<_> = facts
+                .messages
+                .range(..before)
+                .map(|(_, m)| m)
+                .filter(|m| m.channel_id == channel)
+                .collect();
             let skip = older.len().saturating_sub(limit);
             axum::Json(MessagePage {
                 messages: older[skip..].iter().map(|m| (*m).clone()).collect(),
@@ -326,36 +365,24 @@ async fn gateway(
         facts.usernames.last().unwrap().clone()
     };
     let pushes = shared.push.subscribe();
-    upgrade.on_upgrade(move |socket| serve_socket(socket, username, pushes))
+    upgrade.on_upgrade(move |socket| serve_socket(socket, shared, username, pushes))
 }
 
 async fn serve_socket(
     mut socket: WebSocket,
+    shared: Shared,
     username: String,
     mut pushes: broadcast::Receiver<Push>,
 ) {
-    let peer = AccountBrief {
-        id: PEER,
-        username: "peer".into(),
-        identity_key: String::new(),
-        online: false,
-    };
+    let dms = [vec![dm(DM, PEER)], guard(&shared.facts).dms.clone()].concat();
     let ready = WsServerMsg {
         body: WsServerBody::Ready {
             account: account(&username),
-            friends: vec![peer.clone()],
+            friends: vec![dms[0].peer.clone()],
             incoming_requests: vec![],
             outgoing_requests: vec![],
             guilds: vec![],
-            dm_channels: vec![DmChannel {
-                channel: ChannelInfo {
-                    id: DM,
-                    guild_id: None,
-                    kind: ChannelKind::Dm,
-                    name: "dm".into(),
-                },
-                peer,
-            }],
+            dm_channels: dms,
             mailbox: vec![],
         },
     };

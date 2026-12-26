@@ -35,9 +35,52 @@ pub struct Caught {
     /// Id of the current connection, unique per process; `None` offline.
     pub connection: Option<u64>,
     pub channels: HashSet<i64>,
+    /// Channels whose new Messages the gateway pushes to us: those in `Ready`
+    /// and those announced since. Only from there on nothing is missed.
+    pub pushed: HashSet<i64>,
+    /// Newly in `pushed`, waiting for their first [`History::sync`]; with
+    /// whether what they already hold is news.
+    pub announced: Vec<(i64, bool)>,
+    /// Channels in none of our lists that a Message arrived in, to look up;
+    /// and all those looked up.
+    pub unlisted: Vec<i64>,
+    pub looked_up: HashSet<i64>,
     /// Messages deleted during this connection. A page requested before the
     /// deletion can still list them.
     pub deleted: HashSet<i64>,
+}
+
+impl Caught {
+    /// State of a new connection whose `Ready` listed `channels`.
+    pub fn connected(connection: u64, channels: Vec<i64>) -> Caught {
+        Caught {
+            connection: Some(connection),
+            pushed: channels.into_iter().collect(),
+            ..Caught::default()
+        }
+    }
+
+    /// The Instance announced a channel, so it pushes what is said there.
+    pub fn announce(&mut self, channel: i64, news: bool) {
+        if self.pushed.insert(channel) {
+            self.announced.push((channel, news));
+        }
+    }
+
+    /// A Message arrived in a channel nobody told us about.
+    pub fn look_up(&mut self, channel: i64) {
+        if self.looked_up.insert(channel) {
+            self.unlisted.push(channel);
+        }
+    }
+
+    /// We are not in this channel any more. Should it come back, it has to
+    /// be caught up again.
+    pub fn retract(&mut self, channel: i64) {
+        self.pushed.remove(&channel);
+        self.channels.remove(&channel);
+        self.announced.retain(|&(c, _)| c != channel);
+    }
 }
 
 /// Everything a history request needs.
@@ -50,17 +93,13 @@ pub struct History {
 }
 
 impl History {
-    /// Bring every visible channel up to date, one request at a time, the
-    /// open channel first. `new_device`: this store has never seen the
-    /// world, so old history is not news.
-    pub async fn catch_up(self, connection: u64, new_device: bool) {
-        let Some(channels) = guard(&self.state).main().map(visible_channels) else {
-            return;
-        };
+    /// Bring `channels` up to date, one request at a time. See
+    /// [`History::sync`] for `all_old`.
+    pub async fn catch_up(self, connection: u64, channels: Vec<i64>, all_old: bool) {
         for channel in channels {
             let mut wait = Duration::from_secs(2);
             for _ in 0..MAX_ATTEMPTS {
-                match self.sync(connection, channel, new_device).await {
+                match self.sync(connection, channel, all_old).await {
                     Ok(()) => break,
                     // Offline, busy or rate limited: this can pass.
                     Err(e) if e.is_session_end() => return,
@@ -75,13 +114,9 @@ impl History {
         }
     }
 
-    /// Bring one channel up to date.
-    pub async fn sync(
-        &self,
-        connection: u64,
-        channel: i64,
-        new_device: bool,
-    ) -> Result<(), NetError> {
+    /// Bring one channel up to date. `all_old`: what a channel never synced
+    /// before holds is not news (a new device, a Guild just joined).
+    pub async fn sync(&self, connection: u64, channel: i64, all_old: bool) -> Result<(), NetError> {
         let mut before = None;
         let mut news_above = None;
         for _ in 0..MAX_PAGES {
@@ -90,7 +125,8 @@ impl History {
             let publish = |m: &mut MainState, done: &HistoryCommit| {
                 if first {
                     news_above = match done.synced_to {
-                        None if new_device => None,
+                        // 0: not one message known to be received.
+                        None | Some(0) if all_old => None,
                         mark => Some(mark.unwrap_or(0)),
                     };
                 }
@@ -141,7 +177,11 @@ impl History {
         still_wanted: impl Fn(&MainState) -> bool,
         publish: impl FnOnce(&mut MainState, &HistoryCommit),
     ) -> Result<Option<HistoryCommit>, NetError> {
-        let session = guard(&self.state).ws_generation;
+        let (session, pushed) = {
+            let st = guard(&self.state);
+            let pushed = |m: &MainState| m.history.pushed.contains(&channel);
+            (st.ws_generation, st.main().is_some_and(pushed))
+        };
         let held = guard(&self.store).held_ids(channel, before);
         let mut page = self.net.channel_messages(channel, before, PAGE).await?;
         page.messages
@@ -175,7 +215,9 @@ impl History {
             }
             m.has_more
                 .insert(channel, page.has_more || done.floor.is_some());
-            if before.is_none() {
+            // What was said before pushes began may be missing from a page
+            // requested before that.
+            if before.is_none() && pushed && m.history.pushed.contains(&channel) {
                 m.history.channels.insert(channel);
             }
             publish(m, &done);
@@ -190,7 +232,7 @@ impl History {
 }
 
 /// Text channels and DMs, the selected one first.
-fn visible_channels(m: &MainState) -> Vec<i64> {
+pub fn visible_channels(m: &MainState) -> Vec<i64> {
     let mut channels: Vec<i64> = m
         .dms
         .iter()
@@ -211,8 +253,10 @@ fn visible_channels(m: &MainState) -> Vec<i64> {
 mod tests {
     use super::*;
     use crate::session::Sessions;
-    use crate::testing::{DM, Stub, Tmp, api_error, client, eventually, message};
-    use bysyc_common::protocol::ErrorCode;
+    use crate::testing::{
+        DM, PEER, Stub, Tmp, api_error, client, dm, eventually, message, message_in,
+    };
+    use bysyc_common::protocol::{ChannelInfo, ErrorCode, GuildInfo, WsServerBody};
 
     /// Sign in and wait for the first catch-up.
     async fn signed_in(stub: &Stub, dir: &Tmp) -> (Sessions, Arc<Mutex<Store>>) {
@@ -234,9 +278,13 @@ mod tests {
     }
 
     fn held(store: &Arc<Mutex<Store>>) -> Vec<i64> {
+        held_in(store, DM)
+    }
+
+    fn held_in(store: &Arc<Mutex<Store>>, channel: i64) -> Vec<i64> {
         let store = guard(store);
         store
-            .messages_for(DM, None, 10_000)
+            .messages_for(channel, None, 10_000)
             .iter()
             .map(|m| m.id)
             .collect()
@@ -273,6 +321,135 @@ mod tests {
         let expected: Vec<i64> = (1..=250).filter(|&i| i != 3).collect();
         eventually("every page", || held(&store) == expected).await;
         assert!(unread(&ann));
+    }
+
+    fn main<T>(client: &Sessions, f: impl FnOnce(&mut MainState) -> T) -> T {
+        f(guard(&client.state).main_mut().unwrap())
+    }
+
+    /// The DM is on screen before the gateway pushes what is said in it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_said_before_a_channel_is_announced_is_not_missed() {
+        const NEW: i64 = 11;
+        let (stub, dir) = (Stub::start().await, Tmp::new("announced"));
+        let (ann, store) = signed_in(&stub, &dir).await;
+        let missed = |ids: std::ops::RangeInclusive<i64>| {
+            let messages = ids.map(|i| (i, message_in(NEW, i)));
+            stub.facts().messages.extend(messages);
+        };
+        missed(1..=5);
+        let connection = main(&ann, |m| {
+            m.dms.push(dm(NEW, 8));
+            m.history.connection.unwrap()
+        });
+        let history = History {
+            state: ann.state.clone(),
+            store: store.clone(),
+            ctx: ann.ctx.clone(),
+            net: crate::session::saved_net(&store).unwrap(),
+        };
+        history.sync(connection, NEW, true).await.unwrap();
+        assert_eq!(held_in(&store, NEW), [1, 2, 3, 4, 5]);
+
+        missed(6..=155);
+        stub.say_in(NEW, 156);
+        stub.send(WsServerBody::DmOpened { dm: dm(NEW, 8) });
+        eventually("everything", || {
+            held_in(&store, NEW) == (1..=156).collect::<Vec<_>>()
+        })
+        .await;
+        assert!(main(&ann, |m| m.history.channels.contains(&NEW)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_dm_is_listed_and_fetched_once() {
+        const NEW: i64 = 11;
+        let (stub, dir) = (Stub::start().await, Tmp::new("dm-opened"));
+        let (ann, store) = signed_in(&stub, &dir).await;
+        stub.facts().messages.insert(1, message_in(NEW, 1));
+        let mut opened = dm(NEW, 8);
+        opened.peer.identity_key = "key of 8".into();
+        opened.peer.online = true;
+        for _ in 0..2 {
+            stub.send(WsServerBody::DmOpened { dm: opened.clone() });
+        }
+        eventually("history", || held_in(&store, NEW) == [1]).await;
+        stub.say_in(NEW, 2);
+        eventually("live", || held_in(&store, NEW) == [1, 2]).await;
+        main(&ann, |m| {
+            assert_eq!(m.dms.iter().filter(|d| d.channel.id == NEW).count(), 1);
+            assert_eq!(m.trust.key(8), Some("key of 8"));
+            assert!(m.online.contains(&8) && m.unread.contains(&NEW));
+        });
+        assert_eq!(stub.count("GET /channels/11/messages"), 1);
+        assert_eq!(stub.count("GET /dms"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_in_an_unlisted_dm_brings_the_dm() {
+        const NEW: i64 = 11;
+        let (stub, dir) = (Stub::start().await, Tmp::new("unlisted"));
+        let (ann, store) = signed_in(&stub, &dir).await;
+        {
+            let mut facts = stub.facts();
+            facts.dms.extend([dm(NEW, 8), dm(12, 9)]);
+            facts.messages.insert(1, message_in(NEW, 1));
+        }
+        stub.fail("GET /dms", 503, "");
+        stub.say_in(NEW, 2);
+        eventually("a try", || stub.count("GET /dms") == 1).await;
+        eventually("the end of it", || {
+            main(&ann, |m| m.history.looked_up.is_empty())
+        })
+        .await;
+        (3..=5).for_each(|id| stub.say_in(NEW, id));
+        eventually("everything", || held_in(&store, NEW) == [1, 2, 3, 4, 5]).await;
+        let dms: Vec<i64> = main(&ann, |m| m.dms.iter().map(|d| d.channel.id).collect());
+        assert_eq!(dms, [DM, NEW], "12 was not announced");
+        assert_eq!(stub.count("GET /dms"), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guild_channels_are_caught_up_whenever_they_are_announced() {
+        let channel = |id| ChannelInfo {
+            id,
+            guild_id: Some(20),
+            kind: ChannelKind::Text,
+            name: "c".into(),
+        };
+        let guild = GuildInfo {
+            id: 20,
+            name: "g".into(),
+            owner_id: PEER,
+            channels: vec![channel(21)],
+            members: vec![],
+        };
+        let (stub, dir) = (Stub::start().await, Tmp::new("guild"));
+        let (ann, store) = signed_in(&stub, &dir).await;
+        let me = main(&ann, |m| m.account.id);
+        stub.facts().messages.insert(1, message_in(21, 1));
+        let joined = WsServerBody::GuildJoined { guild };
+        stub.send(joined.clone());
+        eventually("the guild", || held_in(&store, 21) == [1]).await;
+        assert!(!main(&ann, |m| m.unread.contains(&21)), "all before us");
+
+        stub.facts().messages.insert(2, message_in(22, 2));
+        stub.send(WsServerBody::ChannelCreated {
+            guild_id: 20,
+            channel: channel(22),
+        });
+        eventually("the channel", || held_in(&store, 22) == [2]).await;
+        assert!(main(&ann, |m| m.unread.contains(&22)));
+
+        // Out of the guild and back in: what was said meanwhile is fetched.
+        stub.send(WsServerBody::MemberLeft {
+            guild_id: 20,
+            account_id: me,
+        });
+        stub.facts().messages.insert(3, message_in(21, 3));
+        stub.send(joined);
+        eventually("the rest", || held_in(&store, 21) == [1, 3]).await;
+        assert!(main(&ann, |m| m.unread.contains(&21)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
