@@ -159,7 +159,7 @@ minutes.
 ```bash
 docker compose up -d --build --wait
 docker compose ps                           # all services healthy
-curl -s https://bysyc.example.com/healthz   # → ok
+curl -s https://bysyc.example.com/readyz    # → ok
 ```
 
 First boot against a fresh database prints a first-registration token to the
@@ -193,7 +193,8 @@ calls dial the TURN relay at the `TURN_ADDR` you set (`bysyc.example.com:3478`).
 
 | Check | Expected |
 |-------|----------|
-| `curl https://<host>/healthz` | `ok` |
+| `curl https://<host>/healthz` | `ok`: the server is running |
+| `curl https://<host>/readyz` | `ok`: it also reaches Postgres and Redis; `503` otherwise |
 | `docker compose logs server` | `bysyc-server listening on 0.0.0.0:8080` + invite code on first boot |
 | `docker compose logs coturn` | no `Cannot bind` errors; allocations appear when a call starts |
 | Client login over `https://` | connects; gateway upgrades to `wss://` |
@@ -277,7 +278,9 @@ The compose stack changed with it:
 6. If `POSTGRES_PASSWORD` was never changed from `change-me`, the script stops
    and the server won't start; [rotate it](#rotating-secrets).
 
-Postgres data, attachments and sessions carry over. Postgres and Redis no
+Postgres data and attachments carry over. Sessions don't: Redis now holds only
+hashes of session tokens, so everyone signs in again once. New Accounts need a
+password of at least 8 characters; existing shorter ones keep working. Postgres and Redis no
 longer publish host ports; for a one-off look use `docker compose exec postgres
 psql -U bysyc`. SeaweedFS no longer preallocates 1 GB per volume file. Files it
 allocated earlier keep their size; to reclaim it, back up and restore into a
@@ -324,7 +327,9 @@ on the edge first.
   declared size, which the presigned upload URL then fixes.
 - **In-app login rate limit** — `/auth/login` and `/auth/register` are
   per-IP rate-limited (default 5 req/min/IP via `AUTH_RATE_PER_MIN`; exceeding
-  returns `429`). Raise it only if legitimate users get throttled.
+  returns `429`). Raise it only if legitimate users get throttled. Sign-ins are
+  also limited per username, whatever address they come from.
+- **Hashed session tokens**: a copy of the Redis data cannot be used to sign in.
 - **Per-account TURN credentials**, valid for 12 hours and limited to 8
   concurrent allocations each. The relay refuses private, loopback, link-local
   and CGNAT peers, so it cannot be used to reach the host's networks
