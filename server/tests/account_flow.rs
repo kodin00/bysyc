@@ -110,7 +110,8 @@ async fn migrations_upgrade_a_populated_database() {
     let g = guild(&h.state, &[a.id]).await;
     sqlx::raw_sql(
         "ALTER TABLE voice_participants DROP COLUMN conn_id; \
-         DELETE FROM schema_migrations WHERE version = 5;",
+         DROP INDEX idx_attachments_unclaimed; \
+         DELETE FROM schema_migrations WHERE version >= 5;",
     )
     .execute(&h.state.pg)
     .await

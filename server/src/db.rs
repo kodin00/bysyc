@@ -103,6 +103,12 @@ const MIGRATION_5: &str = r#"
 ALTER TABLE voice_participants ADD COLUMN conn_id TEXT NOT NULL DEFAULT '';
 "#;
 
+/// Migration 6: the attachments no message has claimed, which are counted per
+/// uploader on every reservation and removed after a day.
+const MIGRATION_6: &str = r#"
+CREATE INDEX idx_attachments_unclaimed ON attachments(uploader_id) WHERE message_id IS NULL;
+"#;
+
 /// Every migration in application order: `(version, sql)`. Append-only —
 /// never edit or reorder a shipped entry.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -111,6 +117,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, MIGRATION_3),
     (4, MIGRATION_4),
     (5, MIGRATION_5),
+    (6, MIGRATION_6),
 ];
 
 /// S1: apply all embedded migrations in order, guarded by schema_migrations.

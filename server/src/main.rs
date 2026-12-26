@@ -1,4 +1,4 @@
-use bysyc_server::{boot, config, db, routes, ws};
+use bysyc_server::{background, boot, config, db, routes, ws};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,6 +26,7 @@ async fn main() -> anyhow::Result<()> {
     let workers = ws_event_workers();
     ws::start_event_bus(&config.redis_url, workers);
     tracing::info!("gateway event bus online ({workers} shared redis subscribers)");
+    background::start(&state);
     let app = routes::router(state);
 
     let addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
