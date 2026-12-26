@@ -3,30 +3,14 @@
 # Run locally with: cargo deny check advisories bans licenses sources
 
 [advisories]
-# RUSTSEC vulnerability advisories fail the check by default; we only ignore
-# explicitly-listed transitive findings until upstream crates ship patched
-# releases. Unmaintained crates are ignored for now because transitive trees
-# carry plenty of them; switch to "workspace" once the direct dependency
-# surface is audited. Yanked crates only warn.
+# RUSTSEC vulnerability advisories always fail the check — that is the real
+# security gate. Fix a finding by upgrading; add an ignore only when no patched
+# release exists, with the reason. Unmaintained crates are ignored for now
+# because transitive trees carry plenty of them; switch to "workspace" once the
+# direct dependency surface is audited. Yanked crates only warn.
 unmaintained = "none"
 yanked = "warn"
-ignore = [
-    # aws-sdk-s3 transitive chain (aws-smithy-http-client / aws-sigv4).
-    "RUSTSEC-2026-0387", # crypto-bigint
-    "RUSTSEC-2026-0385", # ctutils
-    "RUSTSEC-2026-0258", # h2
-    "RUSTSEC-2026-0346", # rustls
-    "RUSTSEC-2026-0349", # rustls
-    "RUSTSEC-2026-0098", # rustls-webpki
-    "RUSTSEC-2026-0099", # rustls-webpki
-    "RUSTSEC-2026-0104", # rustls-webpki
-    "RUSTSEC-2026-0382", # rustls-webpki
-    # testcontainers transitive chain.
-    "RUSTSEC-2025-0111", # tokio-tar
-    # reqwest/tokio-tungstenite transitive roots bundle.
-    "RUSTSEC-2026-0383", # webpki-root-certs
-    "RUSTSEC-2026-0381", # webpki-roots
-]
+ignore = []
 
 [licenses]
 # Allow common permissive OSS licenses; anything not listed here fails.
@@ -42,13 +26,19 @@ allow = [
     "ISC",
     "MIT",
     "MPL-2.0",
+    "NCSA",
     "OFL-1.1",
     "OpenSSL",
+    "Ubuntu-font-1.0",
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "Zlib",
 ]
 confidence-threshold = 0.8
+
+# The workspace crates are unpublished and carry no license field.
+[licenses.private]
+ignore = true
 
 [bans]
 # Warn on duplicate crate versions rather than hard-failing: benign
