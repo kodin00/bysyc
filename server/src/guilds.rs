@@ -12,11 +12,16 @@
 //!   pipelined Redis round trip.
 //!
 //! Semantics pinned for v1:
-//! - Channel create/delete and invite issuance are Owner-only; anyone else
-//!   (Member or not) gets `Forbidden`.
+//! - Channel create/delete and everything about Guild Invites are Owner-only;
+//!   anyone else (Member or not) gets `Forbidden`.
 //! - An Owner may leave their own Guild; the Guild then persists ownerless
-//!   (no ownership transfer or dissolution exists in v1).
+//!   (no ownership transfer or dissolution exists in v1): the Owner's rights
+//!   end with the membership, and return if they rejoin.
+//! - Leaving ends access at once: Calls in the Guild are left, and the
+//!   gateway stops forwarding its channels.
 //! - Deleting a Channel cascades its Messages via FK.
+
+use std::collections::HashMap;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -40,7 +45,11 @@ pub fn router() -> Router<AppState> {
         .route("/guilds", post(create_guild).get(list_guilds))
         .route("/guilds/join", post(join_guild))
         .route("/guilds/{guild_id}/channels", post(create_channel))
-        .route("/guilds/{guild_id}/invites", post(create_invite))
+        .route(
+            "/guilds/{guild_id}/invites",
+            post(create_invite).get(list_invites),
+        )
+        .route("/guilds/{guild_id}/invites/{code}", delete(revoke_invite))
         .route("/guilds/{guild_id}/leave", post(leave_guild))
         .route("/channels/{channel_id}", delete(delete_channel))
         .route("/dms", post(open_dm).get(list_dms))
@@ -53,6 +62,24 @@ pub fn router() -> Router<AppState> {
 /// Guild Invite code: 22 chars of `[a-zA-Z0-9]` (~130 bits).
 fn invite_code() -> String {
     Alphanumeric.sample_string(&mut rand::rng(), 22)
+}
+
+/// Longest guild or channel name, in characters.
+const MAX_NAME_CHARS: usize = 100;
+/// Longest lifetime a Guild Invite can be given: ten years.
+const MAX_INVITE_TTL_SECS: i64 = 10 * 365 * 24 * 60 * 60;
+
+/// Guild and channel names: something visible, bounded, on one line.
+fn check_name(name: &str) -> ApiResult<()> {
+    if name.trim().is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        return Err(ApiError::invalid(format!(
+            "name must be 1-{MAX_NAME_CHARS} characters without line breaks"
+        )));
+    }
+    Ok(())
 }
 
 fn kind_str(kind: &ChannelKind) -> &'static str {
@@ -102,14 +129,24 @@ async fn guild_owner(pool: &sqlx::PgPool, guild_id: i64) -> ApiResult<Option<i64
     )
 }
 
-/// The Guild must exist (else `NotFound`) and be owned by `me` (else
-/// `Forbidden`).
+/// The Guild must exist (else `NotFound`) and `me` must own it and still be a
+/// Member (else `Forbidden`).
 async fn require_owner(pool: &sqlx::PgPool, guild_id: i64, me: i64) -> ApiResult<()> {
     let owner = guild_owner(pool, guild_id)
         .await?
         .ok_or_else(|| ApiError::not_found("no such guild"))?;
     if owner != me {
         return Err(ApiError::forbidden("only the guild owner may do this"));
+    }
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM guild_members WHERE guild_id = $1 AND account_id = $2)",
+    )
+    .bind(guild_id)
+    .bind(me)
+    .fetch_one(pool)
+    .await?;
+    if !member {
+        return Err(ApiError::forbidden("the owner has left this guild"));
     }
     Ok(())
 }
@@ -123,10 +160,40 @@ async fn member_ids(pool: &sqlx::PgPool, guild_id: i64) -> ApiResult<Vec<i64>> {
     )
 }
 
-/// Full GuildInfo snapshot (guild row + channels ordered by id) in one
-/// `guilds LEFT JOIN channels` query — the same shape list_guilds folds.
+/// Fill in the Members of every guild in `guilds`, presence stamped, with one
+/// query and one Redis round trip whatever their number.
+pub(crate) async fn fill_members(state: &AppState, guilds: &mut [GuildInfo]) -> sqlx::Result<()> {
+    if guilds.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = guilds.iter().map(|g| g.id).collect();
+    let rows: Vec<(i64, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT m.guild_id, a.id, a.username, a.identity_key \
+         FROM guild_members m JOIN accounts a ON a.id = m.account_id \
+         WHERE m.guild_id = ANY($1) ORDER BY m.joined_at, a.id",
+    )
+    .bind(&ids)
+    .fetch_all(&state.pg)
+    .await?;
+    let mut by_guild: HashMap<i64, Vec<AccountBrief>> = HashMap::new();
+    for (guild_id, id, username, identity_key) in rows {
+        by_guild.entry(guild_id).or_default().push(AccountBrief {
+            id,
+            username,
+            identity_key: identity_key.unwrap_or_default(),
+            online: false,
+        });
+    }
+    crate::ws::stamp_presence(&state.redis, by_guild.values_mut().flatten()).await;
+    for guild in guilds {
+        guild.members = by_guild.remove(&guild.id).unwrap_or_default();
+    }
+    Ok(())
+}
+
+/// Full GuildInfo snapshot (guild row, channels ordered by id, Members).
 #[allow(clippy::type_complexity)]
-async fn guild_info(pool: &sqlx::PgPool, guild_id: i64) -> ApiResult<GuildInfo> {
+async fn guild_info(state: &AppState, guild_id: i64) -> ApiResult<GuildInfo> {
     // (guild name, owner id, channel id, channel kind, channel name): one row
     // per channel, plus a single all-NULL channel row for an empty guild.
     type Row = (String, i64, Option<i64>, Option<String>, Option<String>);
@@ -136,7 +203,7 @@ async fn guild_info(pool: &sqlx::PgPool, guild_id: i64) -> ApiResult<GuildInfo> 
          WHERE g.id = $1 ORDER BY c.id",
     )
     .bind(guild_id)
-    .fetch_all(pool)
+    .fetch_all(&state.pg)
     .await?;
     // A guild with no channels still yields one row of NULL channel
     // columns; no rows at all means the guild does not exist.
@@ -155,13 +222,15 @@ async fn guild_info(pool: &sqlx::PgPool, guild_id: i64) -> ApiResult<GuildInfo> 
             });
         }
     }
-    Ok(GuildInfo {
+    let mut guild = GuildInfo {
         id: guild_id,
         name,
         owner_id,
         channels,
         members: Vec::new(),
-    })
+    };
+    fill_members(state, std::slice::from_mut(&mut guild)).await?;
+    Ok(guild)
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +242,7 @@ async fn create_guild(
     Authed(me): Authed,
     Json(req): Json<CreateGuildRequest>,
 ) -> ApiResult<Json<GuildInfo>> {
+    check_name(&req.name)?;
     let mut tx = state.pg.begin().await?;
     let (guild_id,): (i64,) =
         sqlx::query_as("INSERT INTO guilds (name, owner_id) VALUES ($1, $2) RETURNING id")
@@ -203,7 +273,7 @@ async fn create_guild(
     tx.commit().await?;
     tracing::info!(guild_id, owner_id = me, "guild created");
 
-    Ok(Json(GuildInfo {
+    let mut guild = GuildInfo {
         id: guild_id,
         name: req.name,
         owner_id: me,
@@ -222,7 +292,9 @@ async fn create_guild(
             },
         ],
         members: Vec::new(),
-    }))
+    };
+    fill_members(&state, std::slice::from_mut(&mut guild)).await?;
+    Ok(Json(guild))
 }
 
 /// One row of the guild x channel outer join; channel columns are NULL when
@@ -277,6 +349,7 @@ async fn list_guilds(
             });
         }
     }
+    fill_members(&state, &mut guilds).await?;
     Ok(Json(guilds))
 }
 
@@ -310,7 +383,7 @@ async fn join_guild(
     // Idempotent: joining a Guild already joined just returns it (no use
     // consumed, no events).
     if already_member {
-        return Ok(Json(guild_info(&state.pg, guild_id).await?));
+        return Ok(Json(guild_info(&state, guild_id).await?));
     }
 
     // Consume one use, record the membership and list the members from
@@ -348,7 +421,7 @@ async fn join_guild(
 
     // The snapshot and our presence probe are independent; run them
     // concurrently.
-    let (guild, online) = tokio::join!(guild_info(&state.pg, guild_id), is_online(&state, me));
+    let (guild, online) = tokio::join!(guild_info(&state, guild_id), is_online(&state, me));
     let guild = guild?;
     let my_brief = AccountBrief {
         id: me,
@@ -388,6 +461,10 @@ async fn leave_guild(
         .await?
         .ok_or_else(|| ApiError::not_found("no such guild"))?;
 
+    // Lock order: the membership row first, then voice rows. A voice join
+    // holds the channel and then waits for the membership, so it either
+    // finishes before us (and its row is deleted below) or finds no
+    // membership.
     let mut tx = state.pg.begin().await?;
     // v1: the Owner may leave too — the Guild then persists ownerless (no
     // ownership transfer or dissolution flow exists yet).
@@ -400,6 +477,18 @@ async fn leave_guild(
     if deleted == 0 {
         return Err(ApiError::not_found("not a member of this guild"));
     }
+    let channels: Vec<i64> = sqlx::query_scalar("SELECT id FROM channels WHERE guild_id = $1")
+        .bind(guild_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    let calls_left: Vec<i64> = sqlx::query_scalar(
+        "DELETE FROM voice_participants WHERE account_id = $1 AND channel_id = ANY($2) \
+         RETURNING channel_id",
+    )
+    .bind(me)
+    .bind(&channels)
+    .fetch_all(&mut *tx)
+    .await?;
     let remaining: Vec<i64> =
         sqlx::query_scalar("SELECT account_id FROM guild_members WHERE guild_id = $1")
             .bind(guild_id)
@@ -407,15 +496,22 @@ async fn leave_guild(
             .await?;
     tx.commit().await?;
 
-    events::publish_to_accounts(
-        &state.redis_events,
-        &remaining,
-        WsServerBody::MemberLeft {
-            guild_id,
-            account_id: me,
-        },
-    )
-    .await?;
+    // The revocation goes first, so nothing published to these channels from
+    // here on reaches the leaver.
+    events::FanOut::new()
+        .control(me, &events::Control::ChannelsRevoked { channels })
+        .accounts(
+            &remaining,
+            WsServerBody::MemberLeft {
+                guild_id,
+                account_id: me,
+            },
+        )
+        .flush(&state.redis_events)
+        .await?;
+    for channel_id in calls_left {
+        crate::voice::publish_channel_snapshot(&state, channel_id).await;
+    }
     tracing::info!(guild_id, account_id = me, "guild left");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -440,6 +536,7 @@ async fn create_channel(
             "only text and voice channels may be created here (dm is server-created)",
         ));
     }
+    check_name(&req.name)?;
     require_owner(&state.pg, guild_id, me).await?;
 
     let (channel_id,): (i64,) = sqlx::query_as(
@@ -540,6 +637,20 @@ async fn create_invite(
     Path(guild_id): Path<i64>,
     Json(req): Json<CreateGuildInviteRequest>,
 ) -> ApiResult<Json<GuildInviteDto>> {
+    if req
+        .max_uses
+        .is_some_and(|n| !(1..=i64::from(i32::MAX)).contains(&n))
+    {
+        return Err(ApiError::invalid("max_uses must be at least 1"));
+    }
+    if req
+        .ttl_secs
+        .is_some_and(|n| !(1..=MAX_INVITE_TTL_SECS).contains(&n))
+    {
+        return Err(ApiError::invalid(format!(
+            "ttl_secs must be 1..={MAX_INVITE_TTL_SECS}"
+        )));
+    }
     require_owner(&state.pg, guild_id, me).await?;
 
     let code = invite_code();
@@ -558,7 +669,7 @@ async fn create_invite(
     .bind(req.ttl_secs)
     .fetch_one(&state.pg)
     .await?;
-    tracing::info!(guild_id, code = %code, "guild invite issued");
+    tracing::info!(guild_id, "guild invite issued");
 
     Ok(Json(GuildInviteDto {
         code,
@@ -567,6 +678,59 @@ async fn create_invite(
         uses: 0,
         expires_at_ms,
     }))
+}
+
+/// `GET /guilds/{id}/invites` — the Guild's invites that can still be
+/// redeemed. Owner-only.
+async fn list_invites(
+    State(state): State<AppState>,
+    Authed(me): Authed,
+    Path(guild_id): Path<i64>,
+) -> ApiResult<Json<Vec<GuildInviteDto>>> {
+    require_owner(&state.pg, guild_id, me).await?;
+    let rows: Vec<(String, Option<i64>, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT code, max_uses::bigint, uses::bigint, \
+                (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint \
+         FROM guild_invites \
+         WHERE guild_id = $1 AND (expires_at IS NULL OR expires_at > now()) \
+           AND (max_uses IS NULL OR uses < max_uses) \
+         ORDER BY expires_at NULLS LAST, code",
+    )
+    .bind(guild_id)
+    .fetch_all(&state.pg)
+    .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(code, max_uses, uses, expires_at_ms)| GuildInviteDto {
+                code,
+                guild_id,
+                max_uses,
+                uses,
+                expires_at_ms,
+            })
+            .collect(),
+    ))
+}
+
+/// `DELETE /guilds/{id}/invites/{code}` — the code admits nobody from here
+/// on; Members who joined with it stay. Owner-only.
+async fn revoke_invite(
+    State(state): State<AppState>,
+    Authed(me): Authed,
+    Path((guild_id, code)): Path<(i64, String)>,
+) -> ApiResult<StatusCode> {
+    require_owner(&state.pg, guild_id, me).await?;
+    let deleted = sqlx::query("DELETE FROM guild_invites WHERE guild_id = $1 AND code = $2")
+        .bind(guild_id)
+        .bind(&code)
+        .execute(&state.pg)
+        .await?
+        .rows_affected();
+    if deleted == 0 {
+        return Err(ApiError::not_found("no such invite"));
+    }
+    tracing::info!(guild_id, "guild invite revoked");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------
