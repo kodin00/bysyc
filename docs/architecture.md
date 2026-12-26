@@ -14,17 +14,18 @@ detail; this page is the one-host data flow.
                             │
                             ▼
                  Caddy :443 (TLS, ACME :80)
-                            │  reverse_proxy (HTTP + WS upgrade)
+                            │  reverse_proxy (HTTP + WS upgrade;
+                            │  presigned attachment URLs go to SeaweedFS-S3)
                             ▼
             bysyc-server :8080  (axum, plain HTTP, no TLS)
                  │         │         │
                  │         │         └─► SeaweedFS-S3 :8333  (loopback)
                  │         │               presigned PUT/GET for ciphertext blobs;
-                 │         │               SigV4 auth via s3.json; server is sole S3 client
-                 │         └─► Redis :16379  (loopback)
+                 │         │               SigV4 on every request; the bucket is private
+                 │         └─► Redis :6379  (internal network)
                  │               pub/sub fan-out: acct:{id}, chan:{id}
                  │               + session tokens (GETEX) + presence keys (SET EX 90s)
-                 └─► Postgres :15432  (loopback)
+                 └─► Postgres :5432  (internal network)
                       accounts, friends, friend_requests, guilds, guild_members,
                       channels, dm_channels, messages, attachments,
                       one_time_keys, mailbox, voice_participants
@@ -36,11 +37,13 @@ detail; this page is the one-host data flow.
 Caddy terminates TLS and proxies both REST and the WebSocket upgrade
 to `bysyc-server` on `127.0.0.1:8080`. The server has no built-in TLS
 (see [deployment.md](deployment.md#architecture-one-host)); Caddy is
-mandatory on a public VPS. Postgres, Redis, and SeaweedFS stay
-loopback-bound, so only Caddy `:443`/`:80` and coturn
-`:3478`/`:49160-49200` face the internet. The port table and `ufw`
-rules live in [deployment.md](deployment.md#ports-to-open); this page
-does not repeat them.
+mandatory on a public VPS. Attachment bytes don't pass through the
+server: clients use presigned URLs, which Caddy forwards to the S3
+gateway. Postgres and Redis publish no ports, so only Caddy
+`:443`/`:80` and coturn `:3478`/`:49160-49200` face the internet. The
+port table and `ufw` rules live in
+[deployment.md](deployment.md#ports-to-open); this page does not repeat
+them.
 
 ## Request paths
 
@@ -91,7 +94,9 @@ NATs without decryption. Capped at 6 participants and audio-only for
 v1; the topology only breaks down with video. Signaling is relayed
 through the gateway as `WsClientBody::CallSignal` /
 `WsServerBody::CallSignal`. See
-[ADR-0002](adr/0002-calls-mesh-webrtc-with-turn-relay.md).
+[ADR-0002](adr/0002-calls-mesh-webrtc-with-turn-relay.md), and
+[ADR-0010](adr/0010-turn-credentials-and-relay-isolation.md) for TURN
+credentials.
 
 ## Crypto layering
 
