@@ -545,6 +545,7 @@ mod apply_tests {
             name: format!("g{id}"),
             owner_id: owner,
             channels: vec![chan(id * 10 + 1, Some(id), ChannelKind::Text, "general")],
+            members: Vec::new(),
         }
     }
 

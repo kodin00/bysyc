@@ -1085,6 +1085,7 @@ async fn ready_snapshot(state: &AppState, me: i64) -> Result<Ready, ApiError> {
                 name: r.try_get("name")?,
                 owner_id: r.try_get("owner_id")?,
                 channels: Vec::new(),
+                members: Vec::new(),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;

@@ -688,6 +688,7 @@ mod tests {
                 channel(101, Some(100), ChannelKind::Text, "general"),
                 channel(102, Some(100), ChannelKind::Voice, "voice"),
             ],
+            members: Vec::new(),
         }];
         let dms = vec![DmChannel {
             channel: channel(200, None, ChannelKind::Dm, "dm"),

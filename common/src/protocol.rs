@@ -73,7 +73,7 @@
 //! | `DELETE /channels/{id}/messages/{message_id}` | delete one of the caller's own messages | — |
 //! | `POST /attachments/image` | upload a WebP image (server-stored, unencrypted) | raw WebP bytes → [`ImageUploadResponse`] |
 //! | `GET /attachments/{id}/download-url` | presigned download URL | [`DownloadUrlResponse`] |
-//! | `GET /ws?token=...&protocol=2` | WebSocket gateway | [`WsClientMsg`] / [`WsServerMsg`] (binary MessagePack) |
+//! | `GET /ws?token=...&protocol=3` | WebSocket gateway | [`WsClientMsg`] / [`WsServerMsg`] (binary MessagePack) |
 //!
 //! The remaining REST routes (auth, keys, guild/channel creation, invites,
 //! attachments, DMs) are owned by the server crate; the request/response
@@ -250,6 +250,14 @@ pub struct UploadOtkRequest {
     pub one_time_keys: Vec<String>,
 }
 
+/// Response of `GET /keys/otk`: how many of the caller's one-time prekeys
+/// are still unclaimed, so the client knows when to upload more.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct OtkCountResponse {
+    /// Unclaimed one-time prekeys held for the caller.
+    pub count: i64,
+}
+
 /// TURN relay credentials for Calls, returned by `GET /turn`. Static
 /// long-term credentials for the whole Instance in v1.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -358,6 +366,10 @@ pub struct GuildInfo {
     pub owner_id: i64,
     /// All Channels of this Guild known to the caller.
     pub channels: Vec<ChannelInfo>,
+    /// Every Member of the Guild, the caller included. Clients derive the
+    /// recipients of a Megolm session share from this list.
+    #[serde(default)]
+    pub members: Vec<AccountBrief>,
 }
 
 /// Body of "create guild".
@@ -609,6 +621,11 @@ pub struct DownloadUrlResponse {
 // WebSocket gateway
 // ---------------------------------------------------------------------------
 
+/// WebSocket close code sent when the session behind a connection ended
+/// (signed out, or replaced by a newer sign-in). The client must not
+/// reconnect with the same token.
+pub const CLOSE_SESSION_ENDED: u16 = 4001;
+
 /// WebRTC signaling exchanged for a Call. `call_id` is the id of the
 /// (voice) channel hosting the Call; presence in the channel is presence
 /// in the Call.
@@ -640,6 +657,14 @@ pub enum CallSignalKind {
     },
     /// Leave the Call / tear down the peer connection.
     Hangup,
+    /// An offer, answer, candidate or hangup encrypted for the recipient.
+    /// This is how clients send all signaling since v3: SDP carries the DTLS
+    /// fingerprint that authenticates the media, so it must not be readable
+    /// or replaceable by the Instance. The server relays it opaquely.
+    Sealed {
+        /// Base64 ciphertext envelope; opaque to the server.
+        content: String,
+    },
     /// Fallback for an unrecognized signaling payload on the wire. Relayed
     /// verbatim by the server; clients that do not understand it drop it.
     #[serde(other)]
@@ -1054,6 +1079,7 @@ mod tests {
             name: "crew".into(),
             owner_id: 1,
             channels: vec![text_channel()],
+            members: Vec::new(),
         }
     }
 
@@ -1492,6 +1518,7 @@ mod tests {
                             name: "empty".into(),
                             owner_id: 1,
                             channels: vec![],
+                            members: Vec::new(),
                         },
                     ],
                     dm_channels: vec![dm_channel()],

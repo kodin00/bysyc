@@ -52,7 +52,7 @@ does not repeat them.
   login deletes the account's prior token via the `sessacct:{id}`
   pointer, so the old device gets 401 (see
   [ADR-0007](adr/0007-one-device-session.md)).
-- **Realtime**: client -> Caddy -> `GET /ws?token=<token>&protocol=2`
+- **Realtime**: client -> Caddy -> `GET /ws?token=<token>&protocol=3`
   -> axum WebSocket upgrade. Since protocol v2 the gateway carries
   binary MessagePack frames (`encode_ws_server_msg` /
   `decode_ws_client_msg` in `common/src/protocol.rs`); the read side

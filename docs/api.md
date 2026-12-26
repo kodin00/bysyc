@@ -18,7 +18,7 @@ lives in `server/src/routes.rs`, with each module owning its own
   authed unless noted.
 - **WebSocket**: the gateway opens with
   `GET /ws?token=<token>&protocol=<PROTOCOL_VERSION>` where
-  `PROTOCOL_VERSION` is `2` (`common::PROTOCOL_VERSION`). `protocol`
+  `PROTOCOL_VERSION` is `3` (`common::PROTOCOL_VERSION`). `protocol`
   must equal `2` (else 400 + `ErrorCode::ProtocolVersion`) and
   `token` must validate (else 401), both checked *before* the
   upgrade so failures land in the REST error envelope. Since v2 the
@@ -164,7 +164,7 @@ Voice join/leave and WebRTC signaling relay happen over the gateway
 
 ## WebSocket gateway (`server/src/ws.rs`)
 
-`GET /ws?token=<token>&protocol=2` upgrades to a bidirectional
+`GET /ws?token=<token>&protocol=3` upgrades to a bidirectional
 connection. Pre-upgrade failures return the REST error envelope
 above. Post-upgrade, every server frame is a binary MessagePack
 `WsServerMsg`; the reader accepts both binary MessagePack
