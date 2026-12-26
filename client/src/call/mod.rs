@@ -117,16 +117,29 @@ pub fn incoming_call() -> Option<Incoming> {
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
+/// End `old`, whose place a session of the kind `next` takes.
+fn end_replaced(old: &Active, next: CallKind, rejoin: bool, net: &NetHandle) {
+    // The others keep a hangup apart from a new start; when rejoining
+    // it could only hit the session that takes over.
+    old.handle.send(if rejoin {
+        SessionCmd::Abandon
+    } else {
+        SessionCmd::Leave
+    });
+    // Joining another voice channel takes us off the old participant list; a
+    // Private Call is nothing the Instance could tell that from.
+    if old.handle.ui.kind == CallKind::Channel && next == CallKind::Private {
+        let _ = net.out.try_send(WsClientMsg {
+            id: next_msg_id(),
+            body: WsClientBody::VoiceLeave,
+        });
+    }
+}
+
 fn replace_session(cfg: SessionConfig, ws_generation: u64) {
     let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(old) = reg.active.take() {
-        // The others keep a hangup apart from a new start; when rejoining
-        // it could only hit the session that takes over.
-        old.handle.send(if cfg.rejoin {
-            SessionCmd::Abandon
-        } else {
-            SessionCmd::Leave
-        });
+        end_replaced(&old, cfg.kind, cfg.rejoin, &cfg.net);
         // Old engine thread winds down on its own (channel drops below).
     }
     let call_id = cfg.call_id;
@@ -719,5 +732,30 @@ mod tests {
         assert_eq!(incoming_call().map(|i| i.call_id), Some(200));
         decline_incoming(&state, rt.handle());
         assert!(incoming_call().is_none());
+    }
+
+    #[test]
+    fn a_private_call_takes_us_off_the_voice_channels_participant_list() {
+        let (out, mut sent) = tokio::sync::mpsc::channel(8);
+        let net = NetHandle {
+            out,
+            net: crate::net::Net::authenticated("http://127.0.0.1:1", "token"),
+            cache: None,
+        };
+        let mut left = |from, to| {
+            let (cmd, commands) = std::sync::mpsc::channel();
+            let ui = Arc::new(engine::UiState::new(102, from));
+            let old = Active {
+                handle: SessionHandle { cmd, ui },
+                roster_fp: vec![],
+            };
+            end_replaced(&old, to, false, &net);
+            assert!(matches!(commands.try_recv(), Ok(SessionCmd::Leave)));
+            matches!(sent.try_recv(), Ok(m) if matches!(m.body, WsClientBody::VoiceLeave))
+        };
+        assert!(left(CallKind::Channel, CallKind::Private));
+        // Here `VoiceJoin` was sent already; a leave after it would undo it.
+        assert!(!left(CallKind::Channel, CallKind::Channel));
+        assert!(!left(CallKind::Private, CallKind::Private));
     }
 }
