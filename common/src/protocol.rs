@@ -665,8 +665,8 @@ pub enum CallSignalKind {
         /// Base64 ciphertext envelope; opaque to the server.
         content: String,
     },
-    /// Fallback for an unrecognized signaling payload on the wire. Relayed
-    /// verbatim by the server; clients that do not understand it drop it.
+    /// Fallback for an unrecognized signaling payload on the wire. The server
+    /// answers it with [`ErrorCode::InvalidRequest`]; clients drop it.
     #[serde(other)]
     Unknown,
 }

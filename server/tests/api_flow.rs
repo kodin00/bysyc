@@ -52,12 +52,12 @@ async fn auth_register_login_me_round_trip() {
     let invite = mint_invite(&h.state).await;
     let name = unique_name("alice");
 
-    let (token, id) = register(&h.base_url, &name, "pw12345", &invite).await;
+    let (token, id) = register(&h.base_url, &name, "pw123456", &invite).await;
     assert!(token.len() >= 32, "token looks like a session id");
     assert!(id > 0);
 
     // Login yields a fresh token for the same account.
-    let (token2, id2) = login(&h.base_url, &name, "pw12345").await;
+    let (token2, id2) = login(&h.base_url, &name, "pw123456").await;
     assert_eq!(id2, id, "login resolves the same account id");
     assert_ne!(token2, token, "each login mints a new session");
 
@@ -90,7 +90,7 @@ async fn second_login_invalidates_prior_session() {
     let name = unique_name("bob");
 
     // First login.
-    let (token1, id) = register(&h.base_url, &name, "pw12345", &invite).await;
+    let (token1, id) = register(&h.base_url, &name, "pw123456", &invite).await;
 
     // Sanity: the first token works before the second login.
     let status1 = http()
@@ -103,7 +103,7 @@ async fn second_login_invalidates_prior_session() {
     assert!(status1.is_success(), "token1 works before second login");
 
     // Second login on the same account mints a new token.
-    let (token2, id2) = login(&h.base_url, &name, "pw12345").await;
+    let (token2, id2) = login(&h.base_url, &name, "pw123456").await;
     assert_eq!(id2, id, "login resolves the same account id");
     assert_ne!(token2, token1, "each login mints a new session");
 
@@ -141,7 +141,7 @@ async fn concurrent_logins_leave_one_live_session() {
     let h = setup().await;
     let invite = mint_invite(&h.state).await;
     let name = unique_name("carol");
-    let (first, id) = register(&h.base_url, &name, "pw12345", &invite).await;
+    let (first, id) = register(&h.base_url, &name, "pw123456", &invite).await;
     let info: AccountInfo = http()
         .get(format!("{}/auth/me", h.base_url))
         .bearer_auth(&first)
@@ -201,7 +201,7 @@ async fn invite_gating_and_admin_mint() {
     let (status, err) = register_status(
         &h.base_url,
         &unique_name("ghost"),
-        "pw12345",
+        "pw123456",
         "no_such_code",
     )
     .await;
@@ -210,8 +210,8 @@ async fn invite_gating_and_admin_mint() {
     assert_eq!(err.code, ErrorCode::InvalidInvite);
 
     // 2) A minted invite works exactly once: redeem it, then try again.
-    let (_t, _id) = register(&h.base_url, &unique_name("ok"), "pw12345", &code).await;
-    let (status, err) = register_status(&h.base_url, &unique_name("dup"), "pw12345", &code).await;
+    let (_t, _id) = register(&h.base_url, &unique_name("ok"), "pw123456", &code).await;
+    let (status, err) = register_status(&h.base_url, &unique_name("dup"), "pw123456", &code).await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
     let err = err.expect("error body");
     assert_eq!(err.code, ErrorCode::InvalidInvite);
@@ -220,7 +220,7 @@ async fn invite_gating_and_admin_mint() {
     let (non_admin_token, _) = register(
         &h.base_url,
         &unique_name("peasant"),
-        "pw12345",
+        "pw123456",
         &mint_invite(&h.state).await,
     )
     .await;
@@ -244,11 +244,11 @@ async fn guild_create_join_leave() {
     let h = setup().await;
     let invite = mint_invite(&h.state).await;
     let (owner_token, owner_id) =
-        register(&h.base_url, &unique_name("owner"), "pw12345", &invite).await;
+        register(&h.base_url, &unique_name("owner"), "pw123456", &invite).await;
     let (joiner_token, _joiner_id) = register(
         &h.base_url,
         &unique_name("joiner"),
-        "pw12345",
+        "pw123456",
         &mint_invite(&h.state).await,
     )
     .await;
@@ -357,11 +357,11 @@ async fn guild_create_join_leave() {
 async fn message_send_page_delete() {
     let h = setup().await;
     let invite = mint_invite(&h.state).await;
-    let (a_token, a_id) = register(&h.base_url, &unique_name("msg_a"), "pw12345", &invite).await;
+    let (a_token, a_id) = register(&h.base_url, &unique_name("msg_a"), "pw123456", &invite).await;
     let (b_token, b_id) = register(
         &h.base_url,
         &unique_name("msg_b"),
-        "pw12345",
+        "pw123456",
         &mint_invite(&h.state).await,
     )
     .await;
@@ -506,11 +506,11 @@ async fn attachment_create_download_and_idor_fix() {
     let h = setup().await;
     let invite = mint_invite(&h.state).await;
     let (owner_token, _owner_id) =
-        register(&h.base_url, &unique_name("att_owner"), "pw12345", &invite).await;
+        register(&h.base_url, &unique_name("att_owner"), "pw123456", &invite).await;
     let (outsider_token, _) = register(
         &h.base_url,
         &unique_name("att_out"),
-        "pw12345",
+        "pw123456",
         &mint_invite(&h.state).await,
     )
     .await;
@@ -593,11 +593,11 @@ async fn attachment_create_download_and_idor_fix() {
 async fn friend_request_accept_remove() {
     let h = setup().await;
     let invite = mint_invite(&h.state).await;
-    let (a_token, a_id) = register(&h.base_url, &unique_name("fr_a"), "pw12345", &invite).await;
+    let (a_token, a_id) = register(&h.base_url, &unique_name("fr_a"), "pw123456", &invite).await;
     let (b_token, b_id) = register(
         &h.base_url,
         &unique_name("fr_b"),
-        "pw12345",
+        "pw123456",
         &mint_invite(&h.state).await,
     )
     .await;

@@ -23,15 +23,24 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bysyc_common::protocol::{AccountInfo, ApiError, LoginRequest, RegisterRequest, TokenResponse};
+use bysyc_common::PROTOCOL_VERSION;
+use bysyc_common::protocol::{
+    AccountInfo, ApiError, ErrorCode, LoginRequest, RegisterRequest, TokenResponse, WsClientBody,
+    WsClientMsg, WsServerBody, decode_ws_server_msg, encode_ws_client_msg,
+};
+use futures_util::{SinkExt, StreamExt};
 use testcontainers::{
     GenericImage, ImageExt,
     core::{IntoContainerPort, WaitFor},
     runners::AsyncRunner,
 };
+use tokio_tungstenite::tungstenite::Message;
 
 use bysyc_server::ws;
-use bysyc_server::{AppState, Config, boot, router, session};
+use bysyc_server::{AppState, AuthLimits, Config, boot, router_with, session};
+
+/// A well-formed identity key (32 zero bytes).
+pub const IDENTITY_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 /// How long a readiness poll keeps retrying before giving up. First runs pay
 /// the image pull; warm runs finish in a second or two.
@@ -49,6 +58,10 @@ struct EnvUrls {
 }
 
 static ENV: OnceLock<EnvUrls> = OnceLock::new();
+
+/// Gateway liveness intervals for this test binary; production defaults
+/// unless a binary sets it before its first [`setup`].
+pub static GATEWAY_TIMING: OnceLock<ws::Timing> = OnceLock::new();
 
 /// The running containers. Held by the parked infra thread so `Drop` (which
 /// removes them) only runs at process exit — tests reuse one set.
@@ -78,7 +91,8 @@ fn env() -> &'static EnvUrls {
                 // torn down with its test. It spawns, so it needs the runtime
                 // entered — this thread is outside `block_on` here.
                 let _guard = rt.enter();
-                ws::start_event_bus(&urls.redis_url, 2);
+                let timing = GATEWAY_TIMING.get_or_init(ws::Timing::default);
+                ws::start_event_bus_with(&urls.redis_url, 2, *timing);
                 tx.send(urls).expect("send env urls");
                 // Park forever: the runtime, the containers, and the bus
                 // workers stay alive until the process exits.
@@ -216,10 +230,38 @@ impl Drop for Harness {
 /// ephemeral loopback port. Runs migrations (idempotent after the first
 /// boot), registers no routes beyond the production router.
 pub async fn setup() -> Harness {
+    setup_with(AuthLimits::from_env()).await
+}
+
+/// [`setup`] with explicit auth limits.
+pub async fn setup_with(limits: AuthLimits) -> Harness {
+    let env = env();
+    start(&env.database_url, &env.redis_url, limits).await
+}
+
+/// [`setup_with`] on an empty database of its own (and its own Redis database,
+/// since account ids start over), for what happens before any account exists.
+pub async fn setup_fresh(limits: AuthLimits) -> Harness {
+    static FRESH: AtomicU64 = AtomicU64::new(1);
+    let n = FRESH.fetch_add(1, Ordering::Relaxed);
+    let env = env();
+    let admin = sqlx::PgPool::connect(&env.database_url)
+        .await
+        .expect("connect");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE fresh_{n}")))
+        .execute(&admin)
+        .await
+        .expect("create database");
+    let (server, _) = env.database_url.rsplit_once('/').expect("database name");
+    let database_url = format!("{server}/fresh_{n}");
+    start(&database_url, &format!("{}/{n}", env.redis_url), limits).await
+}
+
+async fn start(database_url: &str, redis_url: &str, limits: AuthLimits) -> Harness {
     let env = env();
     let config = Config {
-        database_url: env.database_url.clone(),
-        redis_url: env.redis_url.clone(),
+        database_url: database_url.to_owned(),
+        redis_url: redis_url.to_owned(),
         s3_endpoint: env.s3_endpoint.clone(),
         s3_access_key: "test".into(),
         s3_secret_key: "test".into(),
@@ -231,7 +273,7 @@ pub async fn setup() -> Harness {
         db_max_connections: 4,
     };
     let state = boot(&config).await.expect("boot");
-    let app = router(state.clone());
+    let app = router_with(state.clone(), limits);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -287,16 +329,17 @@ pub async fn mint_admin(state: &AppState) -> (String, i64) {
     let username = unique_name("admin");
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO accounts(username, password_hash, identity_key, is_admin) \
-         VALUES ($1, 'x', 'a2V5', true) RETURNING id",
+         VALUES ($1, 'x', $2, true) RETURNING id",
     )
     .bind(&username)
+    .bind(IDENTITY_KEY)
     .fetch_one(&state.pg)
     .await
     .unwrap_or_else(|e| panic!("mint admin: {e}"));
     let info = AccountInfo {
         id,
         username,
-        identity_key: "a2V5".to_string(),
+        identity_key: IDENTITY_KEY.to_string(),
         created_at_ms: 0,
         is_admin: true,
     };
@@ -315,7 +358,7 @@ pub async fn register(base: &str, username: &str, password: &str, invite: &str) 
             username: username.to_string(),
             password: password.to_string(),
             invite_code: invite.to_string(),
-            identity_key: "a2V5".to_string(),
+            identity_key: IDENTITY_KEY.to_string(),
         })
         .send()
         .await
@@ -346,7 +389,7 @@ pub async fn register_status(
             username: username.to_string(),
             password: password.to_string(),
             invite_code: invite.to_string(),
-            identity_key: "a2V5".to_string(),
+            identity_key: IDENTITY_KEY.to_string(),
         })
         .send()
         .await
@@ -381,4 +424,265 @@ pub async fn login(base: &str, username: &str, password: &str) -> (String, i64) 
         .await
         .unwrap_or_else(|e| panic!("login {username}: decode response: {e}"));
     (tr.token, tr.account.id)
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures straight in the database (no registration, no rate-limit budget)
+// ---------------------------------------------------------------------------
+
+/// An ordinary account with a live session.
+pub struct Account {
+    pub id: i64,
+    pub username: String,
+    pub token: String,
+}
+
+pub async fn account(state: &AppState, tag: &str) -> Account {
+    let username = unique_name(tag);
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts(username, password_hash, identity_key) \
+         VALUES ($1, 'x', $2) RETURNING id",
+    )
+    .bind(&username)
+    .bind(IDENTITY_KEY)
+    .fetch_one(&state.pg)
+    .await
+    .expect("insert account");
+    let token = sign_in(state, id, &username).await;
+    Account {
+        id,
+        username,
+        token,
+    }
+}
+
+/// A new session for the account, as a sign-in creates it: the previous one
+/// ends.
+pub async fn sign_in(state: &AppState, id: i64, username: &str) -> String {
+    let info = AccountInfo {
+        id,
+        username: username.to_owned(),
+        identity_key: IDENTITY_KEY.to_owned(),
+        created_at_ms: 0,
+        is_admin: false,
+    };
+    session::create(&state.redis, id, &info)
+        .await
+        .expect("session create")
+}
+
+pub async fn befriend(state: &AppState, a: i64, b: i64) {
+    sqlx::query("INSERT INTO friends(a, b) VALUES (LEAST($1,$2), GREATEST($1,$2))")
+        .bind(a)
+        .bind(b)
+        .execute(&state.pg)
+        .await
+        .expect("insert friends");
+}
+
+/// Two Friends' DM channel.
+pub async fn dm(state: &AppState, a: i64, b: i64) -> i64 {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO channels(guild_id, kind, name) VALUES (NULL, 'text', '') RETURNING id",
+    )
+    .fetch_one(&state.pg)
+    .await
+    .expect("insert channel");
+    sqlx::query(
+        "INSERT INTO dm_channels(channel_id, a, b) VALUES ($1, LEAST($2,$3), GREATEST($2,$3))",
+    )
+    .bind(id)
+    .bind(a)
+    .bind(b)
+    .execute(&state.pg)
+    .await
+    .expect("insert dm pair");
+    id
+}
+
+pub struct Guild {
+    pub id: i64,
+    pub text: i64,
+    pub voice: i64,
+}
+
+/// A guild owned by the first of `members`, with one text and one voice
+/// channel.
+pub async fn guild(state: &AppState, members: &[i64]) -> Guild {
+    let id: i64 =
+        sqlx::query_scalar("INSERT INTO guilds(name, owner_id) VALUES ('crew', $1) RETURNING id")
+            .bind(members[0])
+            .fetch_one(&state.pg)
+            .await
+            .expect("insert guild");
+    sqlx::query("INSERT INTO guild_members(guild_id, account_id) SELECT $1, unnest($2::bigint[])")
+        .bind(id)
+        .bind(members)
+        .execute(&state.pg)
+        .await
+        .expect("insert members");
+    let mut channels = [0, 0];
+    for (slot, kind) in channels.iter_mut().zip(["text", "voice"]) {
+        *slot = sqlx::query_scalar(
+            "INSERT INTO channels(guild_id, kind, name) VALUES ($1, $2, 'general') RETURNING id",
+        )
+        .bind(id)
+        .bind(kind)
+        .fetch_one(&state.pg)
+        .await
+        .expect("insert channel");
+    }
+    let [text, voice] = channels;
+    Guild { id, text, voice }
+}
+
+// ---------------------------------------------------------------------------
+// REST calls
+// ---------------------------------------------------------------------------
+
+/// One request as `token` with an optional JSON body: status and body (`Null`
+/// when empty or not JSON).
+pub async fn call(
+    method: &str,
+    url: String,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let mut req = reqwest::Client::new()
+        .request(method.parse().expect("method"), &url)
+        .timeout(Duration::from_secs(30));
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let resp = req
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("{method} {url}: {e}"));
+    let status = resp.status().as_u16();
+    let bytes = resp.bytes().await.expect("body");
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+// ---------------------------------------------------------------------------
+// Gateway client
+// ---------------------------------------------------------------------------
+
+/// How long a gateway test waits for something that must happen.
+const GATEWAY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a gateway socket yields next.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum Got {
+    Event(WsServerBody),
+    /// The server closed: its close code, if it sent one.
+    Closed(Option<u16>),
+}
+
+/// A gateway connection past its `Ready` frame.
+pub struct Gateway {
+    pub ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    pub ready: WsServerBody,
+}
+
+impl Gateway {
+    pub async fn open(h: &Harness, token: &str) -> Self {
+        let url = format!("{}?token={token}&protocol={PROTOCOL_VERSION}", h.ws_url);
+        let (ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("ws connect");
+        let mut gateway = Self {
+            ws,
+            ready: WsServerBody::Unknown,
+        };
+        match gateway.next().await {
+            Got::Event(ready @ WsServerBody::Ready { .. }) => gateway.ready = ready,
+            other => panic!("first frame must be Ready, got {other:?}"),
+        }
+        gateway
+    }
+
+    pub async fn send(&mut self, id: u64, body: WsClientBody) {
+        let frame = encode_ws_client_msg(&WsClientMsg { id, body });
+        self.ws
+            .send(Message::Binary(frame.into()))
+            .await
+            .expect("ws send");
+    }
+
+    pub async fn next(&mut self) -> Got {
+        tokio::time::timeout(GATEWAY_TIMEOUT, async {
+            loop {
+                match self.ws.next().await {
+                    Some(Ok(Message::Binary(data))) => {
+                        let msg = decode_ws_server_msg(&data).expect("msgpack decode");
+                        return Got::Event(msg.body);
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        return Got::Closed(frame.map(|f| f.code.into()));
+                    }
+                    None | Some(Err(_)) => return Got::Closed(None),
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+        .expect("nothing arrived in time")
+    }
+
+    /// The next event `pick` returns something for; others are skipped.
+    pub async fn wait_for<T>(&mut self, mut pick: impl FnMut(WsServerBody) -> Option<T>) -> T {
+        loop {
+            match self.next().await {
+                Got::Event(body) => {
+                    if let Some(found) = pick(body) {
+                        return found;
+                    }
+                }
+                Got::Closed(code) => panic!("closed ({code:?}) while waiting for an event"),
+            }
+        }
+    }
+
+    /// The error answering client message `id`.
+    pub async fn error_for(&mut self, id: u64) -> ErrorCode {
+        self.wait_for(|body| match body {
+            WsServerBody::Error {
+                reply_to: Some(to),
+                code,
+                ..
+            } if to == id => Some(code),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Read until the server closes; its close code.
+    pub async fn closed(&mut self) -> Option<u16> {
+        loop {
+            if let Got::Closed(code) = self.next().await {
+                return code;
+            }
+        }
+    }
+
+    /// Everything that arrives within `window`.
+    pub async fn drain(&mut self, window: Duration) -> Vec<WsServerBody> {
+        let mut events = Vec::new();
+        let _ = tokio::time::timeout(window, async {
+            loop {
+                match self.next().await {
+                    Got::Event(body) => events.push(body),
+                    Got::Closed(code) => panic!("closed ({code:?}) while draining"),
+                }
+            }
+        })
+        .await;
+        events
+    }
 }
