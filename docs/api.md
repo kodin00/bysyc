@@ -151,8 +151,8 @@ other endpoint keeps axum's 2 MB default.
 
 | Method & path | Body | Success | Notes |
 |---|---|---|---|
-| `POST /attachments` | `CreateAttachmentRequest { name, size, nonce }` | `CreateAttachmentResponse { attachment: AttachmentMeta, upload_url }` | reserves a row and returns a 15-min presigned `PUT` URL; the client encrypts on-device and PUTs exactly `size` bytes of raw ciphertext to `upload_url` (no auth header; the SigV4 query signature is the authorization); `encrypted: true` |
-| `POST /attachments/image` | raw WebP bytes | `ImageUploadResponse { attachment: AttachmentMeta }` | the deliberate ADR-0001 exception: the Instance receives the raw bytes, validates them as WebP (RIFF/WEBP magic, not Content-Type), and stores them itself under a server-assigned `img_...webp` name; `encrypted: false`, empty nonce; no `upload_url` (bytes are already in object storage) |
+| `POST /attachments` | `CreateAttachmentRequest { name, size, nonce }` | `CreateAttachmentResponse { attachment: AttachmentMeta, upload_url }` | reserves a row (`name` is opaque to the Instance; clients send `attachment` and keep the real name inside the message) and returns a 15-min presigned `PUT` URL; the client encrypts on-device and PUTs exactly `size` bytes of raw ciphertext to `upload_url` (no auth header; the SigV4 query signature is the authorization); `encrypted: true` |
+| `POST /attachments/image` | raw WebP bytes | `ImageUploadResponse { attachment: AttachmentMeta }` | for clients from before protocol v3 only (newer ones encrypt images like any other file): the Instance receives the raw bytes, validates them as WebP (RIFF/WEBP magic, not Content-Type), and stores them itself under a server-assigned `img_...webp` name; `encrypted: false`, empty nonce; no `upload_url` (bytes are already in object storage) |
 | `GET /attachments/{id}/download-url` | none | `DownloadUrlResponse { url, expires_at_ms }` | 10-min presigned `GET`, for whoever may currently send in the channel the attachment was sent to; before it is sent, only for its uploader; `Forbidden` otherwise |
 
 To attach a file to a message, reserve it via `POST /attachments`,

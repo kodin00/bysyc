@@ -1,8 +1,9 @@
 # bysyc
 
 Self-hosted, end-to-end encrypted chat + voice calls for a small group of
-friends — a tiny private Discord. The server only stores and relays
-ciphertext; keys never leave the clients. Pure Rust: egui desktop client,
+friends — a tiny private Discord. Messages, files and calls are ciphertext to
+the server, and keys never leave the clients; what it does see is listed under
+[What the server can see](#what-the-server-can-see). Pure Rust: egui desktop client,
 axum server.
 
 ## Quickstart
@@ -75,14 +76,33 @@ gateway; Postgres state, Redis pub/sub fan-out, SeaweedFS-S3 blobs), and
 `client` (the egui app). Clients establish Olm (vodozemac) sessions to
 transport Megolm group-session keys through directed mailboxes; channel
 messages are Megolm ciphertext the server validates only for shape and size.
-Voice is mesh WebRTC with a TURN relay for hard NATs.
+Voice is mesh WebRTC with a TURN relay for hard NATs; the signals that set a
+call up are sealed end to end as well.
+
+The server hands out everybody's identity key, so the client pins the first
+one it sees per account and stops sending when it changes, until you accept
+the new one. Friends usually change keys by reinstalling. To be sure nobody
+sits in between, compare fingerprints ("identity keys" in a chat) in
+person or over another channel.
 
 Deeper reading: `CONTEXT.md` (domain glossary), `docs/adr/` (Olm/Megolm
-layering, mesh WebRTC + TURN, pure-Rust egui client).
+layering, identity pinning, mesh WebRTC + TURN, pure-Rust egui client).
+
+### What the server can see
+
+- Usernames, friendships, guilds, channels and their names, members, who is
+  online, and who is in a call with whom.
+- Who wrote in which channel and when, the size of each message, what it
+  replies to and whether it carries a file; the size of that file, not its
+  name or contents.
+- With TURN in use, the network addresses of a call's participants.
+- Images sent by clients from before protocol v3 in full, and the names of
+  files they sent: those were not encrypted.
 
 ## v1 limits
 
 - One device per account — a second login supersedes the first.
 - Calls are audio-only, max 6 speakers per channel; video/SFU is v2.
 - No read receipts, message editing, or reactions.
-- Attachment metadata isn't kept across client restarts.
+- Messages from before you joined a guild, or before you signed in on a new
+  device, cannot be read there.

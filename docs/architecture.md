@@ -106,16 +106,23 @@ credentials.
 ## Crypto layering
 
 Messages are ciphertext the Instance validates only for shape and
-size; plaintext exists only on devices. DMs use Olm (vodozemac)
-double-ratchet with prekey bootstrap through directed mailboxes, so a
-DM can start while the peer is offline. Guild channels use
-per-sender Megolm sessions with keys distributed pairwise over
-Olm-encrypted control messages (the WhatsApp sender-key model). The
-Instance never holds keys. Members joining a channel can only
-decrypt from their join point onward. See
+size; plaintext exists only on devices. Every sender has one Megolm
+session per channel or DM and hands its key to each reader pairwise over
+Olm (vodozemac), through directed mailboxes, so this also works while the
+reader is offline (the WhatsApp sender-key model). The key goes out ahead
+of the message; what cannot be delivered stays on a persistent list and is
+retried, and the message shows as waiting for its key meanwhile. A session
+is replaced before the next message once somebody who holds it is gone.
+The Instance never holds keys. Members joining a channel can only
+decrypt from their join point onward.
+
+Keys and call signals go only to the Pinned Identity of an Account, never
+to a key the Instance newly presents. See
+[ADR-0009](adr/0009-identity-pinning-and-sealed-call-signals.md) and, also
+for what the Instance can see,
 [ADR-0001](adr/0001-e2ee-vodozemac-olm-megolm.md); domain terms
-(Instance, Account, Identity Key, Friend, Message, Guild, Channel,
-DM, Call) in [CONTEXT.md](../CONTEXT.md).
+(Instance, Account, Identity Key, Pinned Identity, Friend, Message,
+Guild, Channel, DM, Call) in [CONTEXT.md](../CONTEXT.md).
 
 ## Client
 
@@ -148,4 +155,5 @@ device per account, audio-only calls, no read receipts).
 - [docs/adr/](adr/): 0001 Olm/Megolm, 0002 mesh WebRTC + TURN,
   0003 pure-Rust egui client, 0005 client secrets in a 0600 file,
   0007 one-device session (per-account `sessacct` pointer),
+  0009 identity pinning and sealed call signals, 0010 TURN credentials,
   0011 local data per Account.
