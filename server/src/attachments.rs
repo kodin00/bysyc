@@ -216,39 +216,38 @@ async fn upload_image(
 
 /// GET /attachments/{id}/download-url: short-lived presigned GET.
 ///
-/// Membership-gated before signing. The caller must be the uploader of an
-/// unclaimed attachment (one not yet sent) or a reader of the channel the
-/// attachment's message lives in. Image attachments are plaintext WebP, so
-/// without this check any authenticated account could enumerate ids and
-/// mint a GET for another member's images.
+/// The caller must be able to act in the channel the attachment's message
+/// lives in (the same rule as sending there, so it ends with the guild
+/// membership or friendship), or be the uploader of an attachment not yet
+/// sent.
 async fn download_url(
     State(state): State<AppState>,
     Authed(me): Authed,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<DownloadUrlResponse>> {
-    let row: Option<(String, Option<i64>, i64)> =
-        sqlx::query_as("SELECT s3_key, message_id, uploader_id FROM attachments WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&state.pg)
-            .await?;
-    let Some((s3_key, message_id, uploader_id)) = row else {
+    let row: Option<(String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT a.s3_key, a.uploader_id, m.channel_id \
+         FROM attachments a LEFT JOIN messages m ON m.id = a.message_id \
+         WHERE a.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.pg)
+    .await?;
+    let Some((s3_key, uploader_id, channel_id)) = row else {
         return Err(ApiError::not_found("no such attachment"));
     };
-
-    if let Some(msg_id) = message_id {
-        // The attachment is claimed by a message; the caller must be a
-        // reader of the channel that message lives in.
-        let channel_id: i64 = sqlx::query_scalar("SELECT channel_id FROM messages WHERE id = $1")
-            .bind(msg_id)
-            .fetch_one(&state.pg)
-            .await?;
-        if !crate::messages::can_read(&state.pg, me, channel_id).await? {
-            return Err(ApiError::forbidden("not a member of this channel"));
+    match channel_id {
+        Some(channel_id) => {
+            if !crate::messages::can_post(&state.pg, me, channel_id).await? {
+                return Err(crate::messages::cannot_post());
+            }
         }
-    } else if uploader_id != me {
-        // Unclaimed attachment (not yet sent): only the uploader may mint
-        // a URL, e.g. to retry a failed PUT before sending.
-        return Err(ApiError::forbidden("not the uploader of this attachment"));
+        // Not yet sent: only the uploader may mint a URL, e.g. to retry a
+        // failed PUT before sending.
+        None if uploader_id != me => {
+            return Err(ApiError::forbidden("not the uploader of this attachment"));
+        }
+        None => {}
     }
 
     let url = s3::presign_get(&state, &s3_key, DOWNLOAD_URL_TTL).await?;
