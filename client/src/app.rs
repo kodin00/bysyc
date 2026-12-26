@@ -26,25 +26,25 @@ pub struct BysycApp {
 
 impl BysycApp {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        ctx: &egui::Context,
         state: Arc<Mutex<ClientState>>,
         data: DataDir,
         rt: tokio::runtime::Handle,
     ) -> Result<Self, String> {
         // Image loaders for the embedded SVG icons in the chat view (paper
         // plane / paper clip). Idempotent, so a re-created app is fine.
-        egui_extras::install_image_loaders(&cc.egui_ctx);
+        egui_extras::install_image_loaders(ctx);
 
         // Current Noto Emoji as the emoji fallback font (the builtin copy
         // predates Unicode 11) — incoming messages and IME-typed emoji
         // render through it.
-        install_fonts(&cc.egui_ctx);
+        install_fonts(ctx);
 
         let sessions = Sessions {
             data,
             state: Arc::clone(&state),
             rt: rt.clone(),
-            ctx: cc.egui_ctx.clone(),
+            ctx: ctx.clone(),
         };
         let app = BysycApp {
             login: LoginView::new(sessions.data.last_instance()),
@@ -59,15 +59,8 @@ impl BysycApp {
         app.rt.spawn(async move { sessions.restore().await });
         Ok(app)
     }
-}
 
-impl eframe::App for BysycApp {
-    /// Nothing to poll: background tasks call `ctx.request_repaint()` when
-    /// state changes, and the UI recomputes transient displays (typing
-    /// indicators, banners) while rendering.
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {}
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn render(&mut self, ui: &mut egui::Ui) {
         let (logged_in, opened) = {
             let mut st = state::guard(&self.state);
             (st.is_logged_in(), st.store.take())
@@ -83,6 +76,17 @@ impl eframe::App for BysycApp {
         } else {
             crate::views::login::show(self, ui);
         }
+    }
+}
+
+impl eframe::App for BysycApp {
+    /// Nothing to poll: background tasks call `ctx.request_repaint()` when
+    /// state changes, and the UI recomputes transient displays (typing
+    /// indicators, banners) while rendering.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {}
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render(ui);
     }
 
     fn on_exit(&mut self) {
@@ -184,4 +188,45 @@ fn installed_font_covers_modern_emoji() {
         !axes.is_empty(),
         "live NotoEmoji-Regular is static — the shipped variable font was not installed"
     );
+}
+
+/// Both screens render, and the view follows the Account that signed in.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_switches_from_the_form_to_the_account() {
+    use crate::testing::{DM, Stub, Tmp, eventually, message};
+
+    let (stub, dir) = (Stub::start().await, Tmp::new("app"));
+    stub.facts().messages.insert(1, message(1));
+    let ctx = egui::Context::default();
+    let state = Arc::new(Mutex::new(ClientState::new()));
+    let data = DataDir::open(&dir.0).unwrap();
+    let rt = tokio::runtime::Handle::current();
+    let mut app = BysycApp::new(&ctx, state, data, rt).unwrap();
+    let frame = |app: &mut BysycApp| {
+        ctx.run_ui(egui::RawInput::default(), |ui| app.render(ui))
+            .textures_delta
+            .clear();
+    };
+    eventually("nothing to restore", || {
+        matches!(state::guard(&app.state).phase, state::Phase::Disconnected)
+    })
+    .await;
+    frame(&mut app);
+    assert!(app.store.lock().unwrap().home().is_none());
+
+    app.sessions.sign_in(stub.credentials("ann")).await;
+    eventually("catch-up", || {
+        state::guard(&app.state)
+            .main()
+            .is_some_and(|m| m.history.channels.contains(&DM))
+    })
+    .await;
+    if let Some(m) = state::guard(&app.state).main_mut() {
+        m.selected = state::Selection::Dm(DM);
+    }
+    frame(&mut app);
+    let home = app.store.lock().unwrap().home().cloned();
+    assert_eq!(home.unwrap().account.username, "ann");
+    let st = state::guard(&app.state);
+    assert_eq!(st.main().unwrap().messages[&DM].len(), 1);
 }

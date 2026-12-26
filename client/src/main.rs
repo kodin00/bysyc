@@ -68,7 +68,10 @@ fn main() -> eframe::Result<()> {
         "bysyc",
         options,
         Box::new(|cc| {
-            Ok(Box::new(BysycApp::new(cc, client_state, data, handle)?) as Box<dyn eframe::App>)
+            Ok(
+                Box::new(BysycApp::new(&cc.egui_ctx, client_state, data, handle)?)
+                    as Box<dyn eframe::App>,
+            )
         }),
     );
     drop(rt);
