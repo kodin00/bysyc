@@ -1,5 +1,5 @@
 # Build context must be the workspace root (docker-compose.yml sets this).
-FROM rust:1.99.0-trixie AS build
+FROM rust:1.100.1-trixie AS build
 WORKDIR /build
 # Dependencies first, against stub sources, so only a manifest or lockfile
 # change rebuilds them. Cargo has to load every workspace member, client
