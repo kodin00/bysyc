@@ -258,15 +258,16 @@ pub struct OtkCountResponse {
     pub count: i64,
 }
 
-/// TURN relay credentials for Calls, returned by `GET /turn`. Static
-/// long-term credentials for the whole Instance in v1.
+/// TURN relay credentials for Calls, returned by `GET /turn`. Minted per
+/// request for the calling Account and valid for 12 hours; fetch a fresh set
+/// for every Call.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TurnInfo {
     /// Candidate URLs, e.g. `turn:host:3478`.
     pub urls: Vec<String>,
-    /// TURN username (shared, v1).
+    /// `<unix expiry seconds>:<account id>`.
     pub username: String,
-    /// TURN password (shared, v1).
+    /// TURN password for `username`.
     pub credential: String,
 }
 

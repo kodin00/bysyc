@@ -6,7 +6,8 @@
 //!    1. `POST /attachments` reserves a row and hands back a presigned `PUT`
 //!       URL (15 min). The client encrypts on-device and PUTs raw ciphertext
 //!       bytes to that URL — no auth header, no required Content-Type; the
-//!       SigV4 query signature *is* the authorization.
+//!       SigV4 query signature *is* the authorization, and it covers the
+//!       declared `size`.
 //!    2. The sender references `attachment.id` from `SendMessageRequest`;
 //!       messages.rs (S4) claims the row (`attachments.message_id`) on send.
 //!    3. Recipients fetch bytes via `GET /attachments/{id}/download-url`
@@ -96,7 +97,7 @@ async fn create_attachment(
 
     // Presign the PUT before inserting the row, so a signing failure
     // leaves no dangling attachment record pointing at an unsigned key.
-    let upload_url = s3::presign_put(&state, &s3_key, UPLOAD_URL_TTL).await?;
+    let upload_url = s3::presign_put(&state, &s3_key, req.size, UPLOAD_URL_TTL).await?;
 
     let row = sqlx::query(
         "INSERT INTO attachments(name, size, nonce, s3_key, uploader_id) \

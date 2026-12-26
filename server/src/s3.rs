@@ -7,8 +7,11 @@
 //!
 //! Presigning is purely local: SigV4 signing with the static credentials
 //! happens offline — no request to SeaweedFS is made until the *client*
-//! exercises the signed URL. The signed URL carries no Content-Type
-//! constraint, so clients PUT raw bytes with whatever (or no) Content-Type.
+//! exercises the signed URL. SigV4 signs the host, so presigning uses its own
+//! client built against `S3_PUBLIC_ENDPOINT`, the origin clients connect to;
+//! everything the Instance sends itself goes to `S3_ENDPOINT`. A signed PUT
+//! also fixes the Content-Length, so the gateway rejects a body of any other
+//! size. Content-Type is unconstrained: the bytes are ciphertext.
 
 use std::time::Duration;
 
@@ -30,18 +33,18 @@ const S3_REGION: &str = "us-east-1";
 /// first attachment, it never poisons the process).
 static BUCKET_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
-/// Build a path-style S3 client against the configured SeaweedFS endpoint.
+/// Build a path-style S3 client against `endpoint` (the internal or the public
+/// address of the same SeaweedFS gateway).
 /// `BehaviorVersion::latest()` is set explicitly because we build the SDK
 /// config by hand (no aws-config defaults) — the SDK panics without it.
 ///
-/// Called exactly once at boot; the client then lives in
-/// [`AppState::s`](crate::db::AppState::s) so every request reuses its
-/// connection pool. Never construct one per call — that dials fresh TCP per
+/// Called once per endpoint at boot; the clients then live in
+/// [`AppState`] so every request reuses their connection pool. Never construct one per call — that dials fresh TCP per
 /// request.
-pub fn client(config: &Config) -> Client {
+pub fn client(config: &Config, endpoint: &str) -> Client {
     let s3 = S3Config::builder()
         .behavior_version(BehaviorVersion::latest())
-        .endpoint_url(&config.s3_endpoint)
+        .endpoint_url(endpoint)
         .credentials_provider(Credentials::new(
             &config.s3_access_key,
             &config.s3_secret_key,
@@ -91,15 +94,36 @@ pub async fn ensure_bucket(state: &AppState) -> ApiResult<()> {
         .map(|_| ())
 }
 
-/// Presign an object `PUT` (offline; the URL authorizes the client's raw
-/// body upload — Content-Type is deliberately not part of the signature).
-pub async fn presign_put(state: &AppState, key: &str, expires: Duration) -> ApiResult<String> {
-    sign(&state.s3, &state.config.s3_bucket, key, expires, true).await
+/// Presign an object `PUT` of exactly `size` bytes (offline; the URL
+/// authorizes the client's raw body upload — Content-Type is deliberately not
+/// part of the signature).
+pub async fn presign_put(
+    state: &AppState,
+    key: &str,
+    size: i64,
+    expires: Duration,
+) -> ApiResult<String> {
+    sign_put(
+        &state.s3_presign,
+        &state.config.s3_bucket,
+        key,
+        size,
+        expires,
+    )
+    .await
 }
 
 /// Presign an object `GET` (offline).
 pub async fn presign_get(state: &AppState, key: &str, expires: Duration) -> ApiResult<String> {
-    sign(&state.s3, &state.config.s3_bucket, key, expires, false).await
+    let presigned = state
+        .s3_presign
+        .get_object()
+        .bucket(&state.config.s3_bucket)
+        .key(key)
+        .presigned(expiry(expires)?)
+        .await
+        .map_err(signing_failure(key))?;
+    Ok(presigned.uri().to_string())
 }
 
 /// PUT bytes to `key` in the attachment bucket, via the Instance itself.
@@ -146,35 +170,27 @@ pub async fn delete_object(state: &AppState, key: &str) -> ApiResult<()> {
     Ok(())
 }
 
-async fn sign(
+async fn sign_put(
     client: &Client,
     bucket: &str,
     key: &str,
+    size: i64,
     expires: Duration,
-    put: bool,
 ) -> ApiResult<String> {
-    let config = PresigningConfig::expires_in(expires)
-        .map_err(|e| ApiError::internal(format!("invalid presign expiry: {e}")))?;
-    // The two builders carry distinct error types; map each to ApiError so
-    // the branches agree on `PresignedRequest`.
-    let presigned = if put {
-        client
-            .put_object()
-            .bucket(bucket)
-            .key(key)
-            .presigned(config)
-            .await
-            .map_err(signing_failure(key))?
-    } else {
-        client
-            .get_object()
-            .bucket(bucket)
-            .key(key)
-            .presigned(config)
-            .await
-            .map_err(signing_failure(key))?
-    };
+    let presigned = client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .content_length(size)
+        .presigned(expiry(expires)?)
+        .await
+        .map_err(signing_failure(key))?;
     Ok(presigned.uri().to_string())
+}
+
+fn expiry(expires: Duration) -> ApiResult<PresigningConfig> {
+    PresigningConfig::expires_in(expires)
+        .map_err(|e| ApiError::internal(format!("invalid presign expiry: {e}")))
 }
 
 fn signing_failure<E: std::fmt::Display>(key: &str) -> impl FnOnce(E) -> ApiError + use<'_, E> {
@@ -187,6 +203,43 @@ fn signing_failure<E: std::fmt::Display>(key: &str) -> impl FnOnce(E) -> ApiErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config() -> Config {
+        Config {
+            database_url: String::new(),
+            redis_url: String::new(),
+            s3_endpoint: "http://seaweedfs:8333".into(),
+            s3_public_endpoint: "https://chat.example.com".into(),
+            s3_access_key: "key".into(),
+            s3_secret_key: "secret".into(),
+            s3_bucket: "bysyc".into(),
+            turn_addr: String::new(),
+            turn_secret: String::new(),
+            attachment_max_bytes: 0,
+            db_max_connections: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn presigned_put_targets_the_public_endpoint_and_fixes_the_size() {
+        let config = config();
+        let client = client(&config, &config.s3_public_endpoint);
+        let ttl = Duration::from_secs(60);
+        let url = sign_put(&client, "bysyc", "att/k", 1234, ttl)
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
+        assert!(
+            url.starts_with("https://chat.example.com/bysyc/att/k?"),
+            "{url}"
+        );
+        // The gateway checks every signed header, so the size is enforced
+        // exactly when content-length is among them.
+        assert!(
+            url.contains("X-Amz-SignedHeaders=content-length%3Bhost"),
+            "{url}"
+        );
+    }
 
     #[test]
     fn presign_expiry_construction() {

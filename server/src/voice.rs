@@ -20,12 +20,18 @@
 //!     anything else is `Forbidden`. The signal is then published to
 //!     `acct:{to}` with `from` set to the sender.
 //!
-//! REST surface: `GET /turn` hands clients the static TURN credentials.
+//! REST surface: `GET /turn` mints short-lived TURN credentials per account.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bysyc_common::protocol::{AccountBrief, CallSignalKind, TurnInfo, WsServerBody};
+use hmac::{Hmac, KeyInit, Mac};
+use sha1::Sha1;
 
 use crate::db::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -39,16 +45,35 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/turn", get(turn_info))
 }
 
-/// GET /turn — static long-term TURN credentials for the whole Instance.
-async fn turn_info(
-    State(state): State<AppState>,
-    Authed(_me): Authed,
-) -> ApiResult<Json<TurnInfo>> {
+/// Lifetime of a minted TURN credential. The client fetches one per Call and
+/// keeps using it for refreshes, so it has to outlast the longest Call.
+const TURN_CREDENTIAL_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// GET /turn — TURN credentials minted for the calling account.
+async fn turn_info(State(state): State<AppState>, Authed(me): Authed) -> ApiResult<Json<TurnInfo>> {
+    let expires_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after 1970")
+        + TURN_CREDENTIAL_TTL;
+    let (username, credential) =
+        turn_credentials(&state.config.turn_secret, me, expires_at.as_secs());
     Ok(Json(TurnInfo {
         urls: vec![turn_uri(&state.config.turn_addr)],
-        username: state.config.turn_user.clone(),
-        credential: state.config.turn_password.clone(),
+        username,
+        credential,
     }))
+}
+
+/// Username and credential in the form coturn's `--use-auth-secret` verifies:
+/// `<unix expiry>:<account id>` and base64(HMAC-SHA1(secret, username)).
+/// SHA-1 is fixed by that scheme.
+fn turn_credentials(secret: &str, account_id: i64, expires_at: u64) -> (String, String) {
+    let username = format!("{expires_at}:{account_id}");
+    let mut mac =
+        Hmac::<Sha1>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(username.as_bytes());
+    let credential = BASE64.encode(mac.finalize().into_bytes());
+    (username, credential)
 }
 
 /// Standard ICE URI (`turn:host:port`) from a `host:port` config value.
@@ -316,6 +341,14 @@ pub(crate) async fn publish_channel_snapshot(state: &AppState, channel_id: i64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_credentials_match_the_coturn_scheme() {
+        // Expected value from `openssl dgst -sha1 -hmac <secret> -binary | base64`.
+        let (username, credential) = turn_credentials("north-turn-secret", 42, 1_700_000_000);
+        assert_eq!(username, "1700000000:42");
+        assert_eq!(credential, "MyNLI/MmpN2iXiZh8fvoD8xY8MI=");
+    }
 
     #[test]
     fn turn_uri_is_ice_standard() {

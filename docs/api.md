@@ -132,7 +132,7 @@ other endpoint keeps axum's 2 MB default.
 
 | Method & path | Body | Success | Notes |
 |---|---|---|---|
-| `POST /attachments` | `CreateAttachmentRequest { name, size, nonce }` | `CreateAttachmentResponse { attachment: AttachmentMeta, upload_url }` | reserves a row and returns a 15-min presigned `PUT` URL; the client encrypts on-device and PUTs raw ciphertext to `upload_url` (no auth header; the SigV4 query signature is the authorization); `encrypted: true` |
+| `POST /attachments` | `CreateAttachmentRequest { name, size, nonce }` | `CreateAttachmentResponse { attachment: AttachmentMeta, upload_url }` | reserves a row and returns a 15-min presigned `PUT` URL; the client encrypts on-device and PUTs exactly `size` bytes of raw ciphertext to `upload_url` (no auth header; the SigV4 query signature is the authorization); `encrypted: true` |
 | `POST /attachments/image` | raw WebP bytes | `ImageUploadResponse { attachment: AttachmentMeta }` | the deliberate ADR-0001 exception: the Instance receives the raw bytes, validates them as WebP (RIFF/WEBP magic, not Content-Type), and stores them itself under a server-assigned `img_...webp` name; `encrypted: false`, empty nonce; no `upload_url` (bytes are already in object storage) |
 | `GET /attachments/{id}/download-url` | none | `DownloadUrlResponse { url, expires_at_ms }` | 10-min presigned `GET`; v1 membership model: any authed account can mint a URL for any attachment id (the s3 key is unguessable, the URL expires, and the bytes are ciphertext only peers can decrypt) |
 
@@ -157,7 +157,7 @@ only when the client acknowledges via `WsClientBody::AckMailbox`.
 
 | Method & path | Body | Success | Notes |
 |---|---|---|---|
-| `GET /turn` | none | `TurnInfo { urls, username, credential }` | static long-term TURN credentials for the whole Instance in v1 (`turn:<TURN_ADDR>`); shared user `bysyc` / `TURN_PASSWORD` |
+| `GET /turn` | none | `TurnInfo { urls, username, credential }` | TURN credentials minted for the caller, valid for 12 hours; `username` is `<unix expiry>:<account id>`, `credential` its HMAC under `TURN_SECRET` (coturn's `--use-auth-secret` scheme). Fetch a fresh set for every Call |
 
 Voice join/leave and WebRTC signaling relay happen over the gateway
 (see below), not REST.
