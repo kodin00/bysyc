@@ -1,4 +1,4 @@
-use bysyc_server::{background, boot, config, db, routes, ws};
+use bysyc_server::{background, boot, config, db, routes, serve, ws};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -37,15 +37,29 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
     tracing::info!("bysyc-server listening on {addr}");
-    // into_make_service_with_connect_info injects the peer's SocketAddr into
-    // request extensions, so the auth rate-limiter (rate_limit.rs) can key on
-    // the real client IP even without a reverse proxy setting X-Forwarded-For.
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await?;
-    Ok(())
+    serve(listener, app, stop_signal()?).await
+}
+
+/// Resolves on SIGTERM (`docker stop`, systemd) or SIGINT (Ctrl-C). The
+/// handlers are in place when this returns.
+#[cfg(unix)]
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 /// Gateway shared-subscriber worker count, from `WS_EVENT_WORKERS`

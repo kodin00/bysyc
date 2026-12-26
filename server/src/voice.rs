@@ -13,6 +13,8 @@
 //! - Every change is followed by [`publish_channel_snapshot`], including the
 //!   empty list when the last participant left — that empty list is the
 //!   clients' "Call ended" signal.
+//! - [`sweep`] removes the participations of connections that ended without
+//!   cleaning up, i.e. with their server process.
 //! - [`relay_signal`] authorizes one signal:
 //!   * `call_id` is a **voice channel**: both `from` and `to` must be
 //!     current participants and still members of the guild, or
@@ -199,6 +201,52 @@ pub(crate) async fn sweep_stale(state: &AppState, account_id: i64, conn_id: &str
     .fetch_all(&state.pg)
     .await?;
     for channel_id in left {
+        publish_channel_snapshot(state, channel_id).await;
+    }
+    Ok(())
+}
+
+/// Remove every participation whose connection is no longer its account's live
+/// one, going by the presence key the live connection holds and refreshes: it
+/// belongs to another connection, or expired after its server process died.
+///
+/// Several processes may sweep at once. A row is removed only while it still
+/// names the dead connection, so one that rejoined meanwhile stays.
+pub async fn sweep(state: &AppState) -> ApiResult<()> {
+    let rows: Vec<(i64, i64, String)> =
+        sqlx::query_as("SELECT channel_id, account_id, conn_id FROM voice_participants")
+            .fetch_all(&state.pg)
+            .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut live = redis::cmd("MGET");
+    for (_, account_id, _) in &rows {
+        live.arg(format!("presence:{account_id}"));
+    }
+    let live: Vec<Option<String>> = live.query_async(&mut state.redis.clone()).await?;
+
+    let mut changed = std::collections::BTreeSet::new();
+    for ((channel_id, account_id, conn_id), live) in rows.into_iter().zip(live) {
+        if live.as_deref() == Some(conn_id.as_str()) {
+            continue;
+        }
+        let removed = sqlx::query(
+            "DELETE FROM voice_participants \
+             WHERE channel_id = $1 AND account_id = $2 AND conn_id = $3",
+        )
+        .bind(channel_id)
+        .bind(account_id)
+        .bind(&conn_id)
+        .execute(&state.pg)
+        .await?
+        .rows_affected();
+        if removed > 0 {
+            tracing::info!(channel_id, account_id, "removed a stale call participation");
+            changed.insert(channel_id);
+        }
+    }
+    for channel_id in changed {
         publish_channel_snapshot(state, channel_id).await;
     }
     Ok(())

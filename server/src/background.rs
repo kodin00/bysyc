@@ -12,12 +12,24 @@ use axum::response::{IntoResponse, Response};
 use crate::db::AppState;
 use crate::error::ApiError;
 
+/// How often Calls are checked for participants whose connection is gone.
+const VOICE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// How often old unclaimed attachments are looked for.
 const ATTACHMENT_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Start the periodic jobs. Each runs once right away, which clears up after
 /// a process that ended without doing so itself.
 pub fn start(state: &AppState) {
+    let voice = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(VOICE_SWEEP_INTERVAL);
+        loop {
+            tick.tick().await;
+            if let Err(e) = crate::voice::sweep(&voice).await {
+                tracing::warn!("sweeping stale call participants failed: {}", e.message);
+            }
+        }
+    });
     let attachments = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(ATTACHMENT_SWEEP_INTERVAL);

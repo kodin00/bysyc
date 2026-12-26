@@ -52,7 +52,8 @@
 //! 6. **Disconnect** (every exit path): give up presence if this connection
 //!    still holds it (then fan out `Presence{online:false}`), leave the Calls
 //!    this connection joined, publish their `VoiceState`. The REST session
-//!    survives.
+//!    survives. A stopping server does this for all connections
+//!    ([`close_all`]).
 //!
 //! # One live connection per account
 //!
@@ -106,7 +107,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use redis::aio::ConnectionManager;
 use sqlx::{PgPool, Row};
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use bysyc_common::PROTOCOL_VERSION;
@@ -640,6 +641,8 @@ enum End {
     Behind,
     /// The connection could not be set up.
     Failed,
+    /// The server is stopping.
+    Stopping,
 }
 
 impl End {
@@ -651,6 +654,7 @@ impl End {
             End::Replaced => (1000, "replaced by a newer connection"),
             End::Behind => (1013, "events missed, reconnect"),
             End::Failed => (1011, "could not open the gateway connection"),
+            End::Stopping => (1012, "server restarting"),
         };
         CloseFrame {
             code,
@@ -659,7 +663,36 @@ impl End {
     }
 }
 
+/// Set once the server is stopping.
+static STOPPING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
+/// Number of gateway connections in this process, cleanup included.
+static OPEN: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// Counted in [`OPEN`] while it exists.
+struct OpenConnection;
+
+impl OpenConnection {
+    fn new() -> Self {
+        OPEN.send_modify(|n| *n += 1);
+        Self
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        OPEN.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Close every gateway connection of this process, and any that still comes
+/// in, for good. Returns once all of them are cleaned up.
+pub async fn close_all() {
+    STOPPING.send_replace(true);
+    let _ = OPEN.subscribe().wait_for(|open| *open == 0).await;
+}
+
 async fn run_connection(state: &AppState, socket: WebSocket, conn: Conn) {
+    let _open = OpenConnection::new();
     let conn = Arc::new(conn);
     let me = conn.me;
     let (sink, mut stream) = socket.split();
@@ -721,6 +754,9 @@ async fn serve(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_heard = Instant::now();
     let mut pace = Pace::new(Instant::now());
+    let mut stopping = std::pin::pin!(async {
+        let _ = STOPPING.subscribe().wait_for(|stopping| *stopping).await;
+    });
     let end = loop {
         let next_frame = async {
             tokio::time::sleep_until(pace.next_frame_at()).await;
@@ -731,6 +767,7 @@ async fn serve(
             _ = out.closed() => break End::ClientGone,
             _ = tokio::time::sleep_until(last_heard + idle_timeout) => break End::Idle,
             _ = conn.resync.notified() => resync(state, conn, &topics).await,
+            _ = &mut stopping => break End::Stopping,
             _ = ticker.tick() => {
                 // A full queue has frames to probe the client with already.
                 let _ = out.try_send(WsMessage::Ping(Bytes::new()));
