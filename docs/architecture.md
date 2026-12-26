@@ -111,10 +111,20 @@ DM, Call) in [CONTEXT.md](../CONTEXT.md).
 
 The client is one pure-Rust egui/eframe desktop app: GPU-rendered,
 immediate-mode, repaints only on interaction. Local state is SQLite
-(rusqlite, bundled); the session token and pickle passphrase live in
-a 0600 `secrets.json` in the data dir, not the OS keychain
-([ADR-0003](adr/0003-pure-rust-egui-client.md),
-[ADR-0006](adr/0006-session-secrets-in-0600-file.md)). Voice uses
+(rusqlite, bundled), one store per Account
+([ADR-0011](adr/0011-local-data-per-account.md)); the session token and
+pickle passphrases live in a 0600 `secrets.json` in the 0700 data dir,
+not the OS keychain ([ADR-0003](adr/0003-pure-rust-egui-client.md),
+[ADR-0006](adr/0006-session-secrets-in-0600-file.md)).
+
+The app opens on its cached world and connects in the background. After
+every connect it pages each visible channel backwards from the newest
+Message until it meets what it already holds, at most five pages of 100
+per channel. A longer absence leaves a gap that is recorded in the store
+and closed by scrolling up. It also publishes its Identity Key and keeps
+the Instance stocked with 50 one-time prekeys.
+
+Voice uses
 str0m (sans-I/O WebRTC) over a tokio-owned UDP loop, with cpal for
 capture and Opus for the codec. See `README.md` for v1 limits (one
 device per account, audio-only calls, no read receipts).
@@ -127,4 +137,5 @@ device per account, audio-only calls, no read receipts).
 - [docs/api.md](api.md): REST and WS route surface.
 - [docs/adr/](adr/): 0001 Olm/Megolm, 0002 mesh WebRTC + TURN,
   0003 pure-Rust egui client, 0005 client secrets in a 0600 file,
-  0007 one-device session (per-account `sessacct` pointer).
+  0007 one-device session (per-account `sessacct` pointer),
+  0011 local data per Account.
