@@ -104,13 +104,20 @@ const MIGRATIONS: &[(i64, &str)] = &[
 /// S1: apply all embedded migrations in order, guarded by schema_migrations.
 ///
 /// Idempotent and safe on an empty database: the guard table is created with
-/// `IF NOT EXISTS`, and each migration runs at most once, each inside its
-/// own transaction together with its version bookkeeping row.
+/// an existence check, and each migration runs at most once. Everything pending
+/// applies in one transaction under an advisory lock, so servers booting
+/// against the same database at once serialize instead of racing on the DDL.
 pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    // Transaction-scoped: released by the commit, or the rollback on error.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('bysyc:migrate'))")
+        .execute(&mut *tx)
+        .await?;
+
     // Existence check instead of `CREATE TABLE IF NOT EXISTS` so repeat
     // boots don't log Postgres' "already exists, skipping" NOTICE.
     let guarded: bool = sqlx::query_scalar("SELECT to_regclass('schema_migrations') IS NOT NULL")
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
     if !guarded {
         sqlx::raw_sql(
@@ -119,7 +126,7 @@ pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
                  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
              )",
         )
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
 
@@ -127,12 +134,11 @@ pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
         let already_applied: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)")
                 .bind(version)
-                .fetch_one(pool)
+                .fetch_one(&mut *tx)
                 .await?;
         if already_applied {
             continue;
         }
-        let mut tx = pool.begin().await?;
         // raw_sql: the DDL is a multi-statement batch, which prepared
         // statements refuse — this uses the simple protocol instead.
         sqlx::raw_sql(sql).execute(&mut *tx).await?;
@@ -140,9 +146,9 @@ pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
             .bind(version)
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
-        tracing::info!(version, "applied database migration");
+        tracing::info!(version, "applying database migration");
     }
+    tx.commit().await?;
     Ok(())
 }
 
