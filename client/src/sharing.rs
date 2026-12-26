@@ -119,7 +119,11 @@ pub async fn encrypt_for_channel(
     )
     .await;
     if !to.unknown.is_empty() || !engine.owed_shares(channel_id).is_empty() {
-        let retrying = guard(state).main().is_some_and(|m| m.share_retrying);
+        // A running loop may be past this channel already.
+        let retrying = guard(state).main_mut().is_some_and(|m| {
+            m.share_more |= m.share_retrying;
+            m.share_retrying
+        });
         if !retrying {
             kick(state, net, &tokio::runtime::Handle::current());
         }
@@ -141,6 +145,7 @@ pub fn kick(state: &Arc<Mutex<ClientState>>, net: &Net, rt: &tokio::runtime::Han
         let Some(m) = st.main_mut() else { return };
         m.share_epoch += 1;
         m.share_retrying = true;
+        m.share_more = false;
         // We may have come to share a guild or friendship since.
         m.claim_waits.retain(|_, wait| !wait.refused);
         m.share_epoch
@@ -175,6 +180,10 @@ pub fn kick(state: &Arc<Mutex<ClientState>>, net: &Net, rt: &tokio::runtime::Han
                 if current(&st)
                     && let Some(m) = st.main_mut()
                 {
+                    if std::mem::take(&mut m.share_more) {
+                        pause = RETRY_MIN;
+                        continue;
+                    }
                     m.share_retrying = false;
                 }
                 return;
@@ -546,6 +555,33 @@ pub(crate) mod tests {
             },
         );
         (state, mine)
+    }
+
+    /// The loop is past the channel when a send there leaves a share behind.
+    #[tokio::test]
+    async fn a_share_that_fails_during_a_round_is_retried_by_the_same_loop() {
+        const OTHER: i64 = 300;
+        let bob = engine();
+        let (state, mine) = world(&bob);
+        let instance = Instance::start(keys(&bob, true), 429).await;
+        mine.prepare_outbound(OTHER, &[]).unwrap();
+        let lock = channel_lock(&state, OTHER).unwrap();
+        let round = lock.lock().await;
+        kick(&state, &instance.net, &tokio::runtime::Handle::current());
+        // On this one thread: the loop runs until it waits for the lock.
+        tokio::task::yield_now().await;
+        encrypt_for_channel(&state, &mine, &instance.net, DM, "x")
+            .await
+            .unwrap();
+        assert_eq!(mine.owed_shares(DM).len(), 1);
+
+        instance.answers.lock().unwrap().1 = 204;
+        drop(round);
+        crate::testing::eventually("the share", || mine.owed_shares(DM).is_empty()).await;
+        crate::testing::eventually("the end of the loop", || {
+            !guard(&state).main().unwrap().share_retrying
+        })
+        .await;
     }
 
     #[tokio::test]

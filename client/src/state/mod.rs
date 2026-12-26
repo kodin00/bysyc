@@ -241,9 +241,11 @@ pub struct MainState {
     /// A `Ready` was applied since the last [`crate::net::drain_followups`].
     pub just_connected: bool,
     /// Bookkeeping of [`crate::sharing`]: the running share loop, whether it
-    /// still has work, and one lock per channel.
+    /// still has work, whether more came up since it looked, and one lock per
+    /// channel.
     pub share_epoch: u64,
     pub share_retrying: bool,
+    pub share_more: bool,
     pub share_locks: HashMap<i64, Arc<tokio::sync::Mutex<()>>>,
     /// Accounts whose keys are not claimed again for now.
     pub claim_waits: HashMap<i64, crate::sharing::ClaimWait>,
@@ -321,6 +323,7 @@ impl MainState {
             just_connected: false,
             share_epoch: 0,
             share_retrying: false,
+            share_more: false,
             share_locks: HashMap::new(),
             claim_waits: HashMap::new(),
             outbox_acks: Vec::new(),
