@@ -28,9 +28,6 @@ const MAX_PAGES: usize = 5;
 /// Tries per channel before leaving it to the next connect (or to the user
 /// opening it).
 const MAX_ATTEMPTS: u32 = 5;
-/// The Instance starts forwarding a channel's events moments after `Ready`.
-/// Requesting pages right away could miss a Message sent in between.
-const SETTLE: Duration = Duration::from_millis(300);
 
 /// Which channels hold everything up to now, valid for one connection.
 #[derive(Debug, Default)]
@@ -57,7 +54,6 @@ impl History {
     /// open channel first. `new_device`: this store has never seen the
     /// world, so old history is not news.
     pub async fn catch_up(self, connection: u64, new_device: bool) {
-        tokio::time::sleep(SETTLE).await;
         let Some(channels) = guard(&self.state).main().map(visible_channels) else {
             return;
         };

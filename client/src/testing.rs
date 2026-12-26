@@ -229,6 +229,12 @@ fn scripted(shared: &Shared, method: &Method, path: &str) -> Option<Response> {
     Some((StatusCode::from_u16(status).unwrap(), body).into_response())
 }
 
+fn authorized(facts: &Facts, headers: &HeaderMap) -> bool {
+    let bearer = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let expected = facts.token.as_ref().map(|t| format!("Bearer {t}"));
+    expected.is_some() && bearer == expected.as_deref()
+}
+
 fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, api_error(ErrorCode::Unauthorized)).into_response()
 }
@@ -265,15 +271,7 @@ async fn rest(
         }
         _ => {}
     }
-    let bearer = headers.get("authorization").and_then(|v| v.to_str().ok());
-    if facts.token.is_none()
-        || bearer
-            != facts
-                .token
-                .as_ref()
-                .map(|t| format!("Bearer {t}"))
-                .as_deref()
-    {
+    if !authorized(&facts, &headers) {
         return unauthorized();
     }
     match (method.as_str(), uri.path()) {
@@ -314,7 +312,7 @@ async fn rest(
 
 async fn gateway(
     State(shared): State<Shared>,
-    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     if let Some(failure) = scripted(&shared, &Method::GET, "/ws") {
@@ -322,7 +320,7 @@ async fn gateway(
     }
     let username = {
         let facts = guard(&shared.facts);
-        if facts.token.is_none() || query.get("token") != facts.token.as_ref() {
+        if !authorized(&facts, &headers) {
             return unauthorized();
         }
         facts.usernames.last().unwrap().clone()

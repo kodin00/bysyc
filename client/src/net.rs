@@ -11,7 +11,7 @@
 //!   · `DELETE /friends/{id}`
 //! - `GET /channels/{id}/messages?before=<id>&limit=<n>` ([`MessagePage`])
 //! - `GET /attachments/{id}/download-url` ([`DownloadUrlResponse`])
-//! - `GET /ws?token=...&protocol=3` (WebSocket; frames are binary MessagePack)
+//! - `GET /ws?protocol=3` (WebSocket, token in the `Authorization` header; frames are binary MessagePack)
 //!
 //! The paths below are the client's assumed contract for endpoints whose
 //! routes the server crate still owns (server modules are stubs at the time
@@ -51,8 +51,7 @@
 //! not `ApiError` degrades to `Err("HTTP <status>")`. Calls whose caller
 //! has to tell failures apart return [`NetError`] instead.
 //!
-//! No error text carries a URL: the gateway's holds the session token, and
-//! presigned ones are credentials of their own.
+//! No error text carries a URL: presigned ones are credentials.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -889,9 +888,8 @@ impl NetHandle {
 // WebSocket gateway
 // ---------------------------------------------------------------------------
 
-/// Derive the WS gateway URL from the REST base URL, percent-encoding the
-/// token (tokens are opaque and may contain URL-sensitive bytes).
-pub fn ws_url_from_base(base: &str, token: &str) -> String {
+/// Derive the WS gateway URL from the REST base URL.
+pub fn ws_url_from_base(base: &str) -> String {
     let trimmed = base.trim().trim_end_matches('/');
     let host = if let Some(h) = trimmed.strip_prefix("https://") {
         format!("wss://{h}")
@@ -900,23 +898,23 @@ pub fn ws_url_from_base(base: &str, token: &str) -> String {
     } else {
         format!("ws://{trimmed}")
     };
-    format!(
-        "{host}/ws?token={}&protocol={PROTOCOL_VERSION}",
-        pct_encode(token)
-    )
+    format!("{host}/ws?protocol={PROTOCOL_VERSION}")
 }
 
-fn pct_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+/// The gateway upgrade request. The token travels in a header: URLs end up
+/// in proxy logs and error texts.
+fn ws_request(
+    base: &str,
+    token: &str,
+) -> Result<tungstenite::handshake::client::Request, ConnectError> {
+    use reqwest::header::{AUTHORIZATION, HeaderValue};
+    use tungstenite::client::IntoClientRequest;
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| ConnectError::Other("the saved session is not usable".into()))?;
+    bearer.set_sensitive(true);
+    let mut request = ws_url_from_base(base).into_client_request()?;
+    request.headers_mut().insert(AUTHORIZATION, bearer);
+    Ok(request)
 }
 
 /// Create the outgoing queue + [`NetHandle`], then spawn [`run_ws`] on the
@@ -1092,7 +1090,7 @@ impl From<tungstenite::Error> for ConnectError {
             tungstenite::Error::Tls(e) => {
                 ConnectError::Other(format!("secure connection failed: {e}"))
             }
-            // Others can quote the URL, and with it the token.
+            // Others can quote the request.
             _ => ConnectError::Other("cannot reach the Instance".into()),
         }
     }
@@ -1185,14 +1183,12 @@ pub async fn run_ws(
         if !alive(&state, generation) {
             return;
         }
-        let url = ws_url_from_base(&base, &token);
-        let connected = match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async(url.as_str()),
-        )
-        .await
-        {
-            Ok(result) => result.map_err(ConnectError::from),
+        let connect = async {
+            let request = ws_request(&base, &token)?;
+            Ok(tokio_tungstenite::connect_async(request).await?)
+        };
+        let connected = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+            Ok(result) => result,
             Err(_) => Err(ConnectError::Other("connection timed out".into())),
         };
         if !alive(&state, generation) {
@@ -1431,32 +1427,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ws_url_from_base_scheme_slash_and_token() {
-        // http → ws, https → wss, no scheme → ws prefix, trailing slash
-        // trimmed, token percent-encoded, protocol version appended.
-        let url = ws_url_from_base("http://127.0.0.1:8080", "tok");
-        assert_eq!(url, "ws://127.0.0.1:8080/ws?token=tok&protocol=3");
-        let url = ws_url_from_base("https://example.com/", "tok");
-        assert_eq!(url, "wss://example.com/ws?token=tok&protocol=3");
-        let url = ws_url_from_base("http://localhost:8080/", "a b%+");
-        assert_eq!(url, "ws://localhost:8080/ws?token=a%20b%25%2B&protocol=3");
-        // A bare host (no scheme) is treated as http → ws.
-        let url = ws_url_from_base("127.0.0.1:8080", "tok");
-        assert_eq!(url, "ws://127.0.0.1:8080/ws?token=tok&protocol=3");
+    fn ws_url_from_base_scheme_and_slash() {
+        // http → ws, https → wss, no scheme → ws, trailing slash trimmed,
+        // protocol version appended.
+        for (base, url) in [
+            ("http://127.0.0.1:8080", "ws://127.0.0.1:8080/ws?protocol=3"),
+            ("https://example.com/", "wss://example.com/ws?protocol=3"),
+            ("127.0.0.1:8080", "ws://127.0.0.1:8080/ws?protocol=3"),
+        ] {
+            assert_eq!(ws_url_from_base(base), url);
+        }
     }
 
     #[test]
-    fn pct_encode_passes_unreserved_and_escapes_rest() {
-        // Unreserved set (RFC 3986) passes through verbatim.
-        assert_eq!(pct_encode("AZaz09-_.~"), "AZaz09-_.~");
-        // The four characters most likely in an opaque token.
-        assert_eq!(pct_encode("%"), "%25");
-        assert_eq!(pct_encode("+"), "%2B");
-        assert_eq!(pct_encode(" "), "%20");
-        // Multibyte UTF-8 is encoded byte-wise (é = 0xC3 0xA9).
-        assert_eq!(pct_encode("é"), "%C3%A9");
-        // Empty in, empty out.
-        assert!(pct_encode("").is_empty());
+    fn the_token_travels_in_a_header_only() {
+        let request = ws_request("https://example.com", "s3cret").unwrap();
+        assert_eq!(request.headers()["authorization"], "Bearer s3cret");
+        assert!(!request.uri().to_string().contains("s3cret"));
+        assert!(!format!("{request:?}").contains("s3cret"));
     }
 
     /// `jittered` must stay within the ±30% band for every draw; a fixed
@@ -1515,16 +1503,15 @@ mod tests {
         assert_eq!(close_reason(None), Disconnect::Lost);
     }
 
-    /// The gateway URL holds the token, presigned ones a signature.
     #[tokio::test]
     async fn error_texts_carry_no_url() {
         let base = {
             let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", free.local_addr().unwrap())
         };
-        let url = ws_url_from_base(&base, "s3cret");
-        for url in [url.as_str(), "ws://no-such-host.invalid/ws?token=s3cret"] {
-            let error = tokio_tungstenite::connect_async(url).await.unwrap_err();
+        for base in [base.as_str(), "http://no-such-host.invalid"] {
+            let request = ws_request(base, "s3cret").unwrap();
+            let error = tokio_tungstenite::connect_async(request).await.unwrap_err();
             let shown = format!("{:?}", ConnectError::from(error));
             assert!(
                 !shown.contains("s3cret") && !shown.contains("/ws"),
