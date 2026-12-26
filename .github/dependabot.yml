@@ -13,3 +13,23 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+
+  # Base images of the server image.
+  - package-ecosystem: "docker"
+    directory: "/server"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  # Images of the compose stack.
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "/"
+      - "/deploy/smoke"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    ignore:
+      # A new major needs a dump and restore of every existing volume.
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
