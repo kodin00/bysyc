@@ -298,24 +298,21 @@ async fn two_accounts_full_flow() {
     // 5. Session reuse: a's second message rides the SAME outbound Megolm
     //    session — same session id, no re-share, no rotation.
     let sid_after_first = a
-        .with_main(|m| m.outbound_sid.get(&dm_ch).cloned())
-        .flatten()
+        .engine()
+        .and_then(|e| e.outbound_session_id(dm_ch))
         .expect("a must track the DM session id after the first send");
     let text3 = "hello again";
     let dto3 = a.send_chat(dm_ch, text3).await;
     let sid_after_third = a
-        .with_main(|m| m.outbound_sid.get(&dm_ch).cloned())
-        .flatten()
+        .engine()
+        .and_then(|e| e.outbound_session_id(dm_ch))
         .expect("a must still track the DM session id");
     assert_eq!(
         sid_after_first, sid_after_third,
         "the DM session must not rotate between sends"
     );
     assert!(
-        a.engine()
-            .expect("a engine")
-            .drain_pending_shares()
-            .is_empty(),
+        a.engine().expect("a engine").owed_shares(dm_ch).is_empty(),
         "no share may be pending after a reuse send"
     );
     b.wait_for_plaintext(

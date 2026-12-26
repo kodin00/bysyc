@@ -11,16 +11,21 @@
 //! supplies its own codes (the e2e test mints them via the server binary; the
 //! hermetic test inserts them straight into the DB).
 
+// Each test binary uses its own part of this module.
+#![allow(dead_code)]
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bysyc_client::crypto::Envelope;
+use bysyc_client::crypto::{Engine, Envelope};
 use bysyc_client::net::{Net, publish_keys, spawn_ws};
 use bysyc_client::state::{ClientState, ConnStatus, EngineBoot, MainState, Phase, guard};
 use bysyc_client::store::{Store, bootstrap_engine};
 use bysyc_client::views;
-use bysyc_common::protocol::{MessageDto, RegisterRequest};
+use bysyc_common::protocol::{
+    LoginRequest, MessageDto, RegisterRequest, WsServerBody, WsServerMsg,
+};
 use eframe::egui::Context as EguiContext;
 
 /// How long to wait for a WS-driven condition before failing.
@@ -60,6 +65,19 @@ impl Drop for TempDir {
 // Side
 // ---------------------------------------------------------------------------
 
+/// A world as the login flow leaves it: engine staged, waiting for `Ready`.
+fn signed_in_state(
+    engine: Arc<Engine>,
+    outbound: std::collections::HashSet<i64>,
+) -> Arc<Mutex<ClientState>> {
+    let mut st = ClientState::new();
+    st.pending_engine = Some(EngineBoot { engine, outbound });
+    // run_ws exits immediately while Disconnected — the login flow flips the
+    // phase to Connecting before spawning it.
+    st.phase = Phase::Connecting("test".into());
+    Arc::new(Mutex::new(st))
+}
+
 /// One fully-connected account: fresh store in a temp dir, bootstrapped
 /// engine (real OS-keychain passphrase), session token, and the production
 /// WS task pushing every server event into `state`.
@@ -72,7 +90,7 @@ pub struct Side {
     pub store: Arc<Mutex<Store>>,
     pub net: Net,
     pub ws_task: tokio::task::JoinHandle<()>,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 impl Side {
@@ -107,17 +125,7 @@ impl Side {
         let net = Net::authenticated(base, &resp.token);
         publish_keys(&net, &engine).await;
 
-        let state = Arc::new(Mutex::new(ClientState::new()));
-        {
-            let mut st = guard(&state);
-            st.pending_engine = Some(EngineBoot {
-                engine: engine.clone(),
-                outbound,
-            });
-            // run_ws exits immediately while Disconnected — the login flow
-            // flips the phase to Connecting before spawning it.
-            st.phase = Phase::Connecting("test".into());
-        }
+        let state = signed_in_state(engine, outbound);
         let ws_task = spawn_ws(
             rt,
             Arc::clone(&state),
@@ -135,7 +143,7 @@ impl Side {
             store,
             net,
             ws_task,
-            _dir: dir,
+            dir,
         };
         side.wait_until(
             "first WS Ready",
@@ -148,6 +156,54 @@ impl Side {
             "engine must be attached after Ready"
         );
         side
+    }
+
+    /// Close the app and open it again: only the database (and the secrets
+    /// file) survive.
+    pub async fn restart(&mut self, rt: &tokio::runtime::Handle, ctx: &EguiContext) {
+        self.drop_ws();
+        let (engine, outbound) =
+            bootstrap_engine(&self.store, &self.username).expect("bootstrap engine");
+        publish_keys(&self.net, &engine).await;
+        self.state = signed_in_state(engine, outbound);
+        self.respawn_ws(rt, ctx);
+        self.wait_until(
+            "Ready after a restart",
+            || self.is_logged_in(),
+            || format!("{} never reached LoggedIn", self.username),
+        )
+        .await;
+    }
+
+    /// Install the app anew and sign in to the same account: a new identity,
+    /// and nothing of the old state.
+    pub async fn reinstall(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &EguiContext,
+        password: &str,
+    ) {
+        self.drop_ws();
+        self.dir = TempDir::new(&self.username);
+        self.store = Arc::new(Mutex::new(
+            Store::open(&self.dir.path().join("bysyc.db")).expect("open temp store"),
+        ));
+        self.token = Net::new(&self.base)
+            .login(&LoginRequest {
+                username: self.username.clone(),
+                password: password.to_string(),
+            })
+            .await
+            .expect("login")
+            .token;
+        self.net = Net::authenticated(&self.base, &self.token);
+        self.restart(rt, ctx).await;
+    }
+
+    /// Feed one server event into this side's world, for what the server in
+    /// this tree does not send yet.
+    pub fn inject(&self, ctx: &EguiContext, body: WsServerBody) {
+        bysyc_client::state::apply_server_msg(&self.state, &self.store, ctx, WsServerMsg { body });
     }
 
     pub fn is_logged_in(&self) -> bool {
@@ -172,6 +228,13 @@ impl Side {
     /// `encrypt_share_and_send` the composer uses (Megolm encrypt, share
     /// first when needed, POST, persist own plaintext, reconcile temp row).
     pub async fn send_chat(&self, channel_id: i64, text: &str) -> MessageDto {
+        self.try_send_chat(channel_id, text)
+            .await
+            .unwrap_or_else(|e| panic!("{}: send_chat on {channel_id} failed: {e}", self.username))
+    }
+
+    /// [`Side::send_chat`] for sends that may be refused.
+    pub async fn try_send_chat(&self, channel_id: i64, text: &str) -> Result<MessageDto, String> {
         let engine = self
             .engine()
             .expect("crypto engine attached (sending is impossible without it)");
@@ -190,7 +253,6 @@ impl Side {
             None,
         )
         .await
-        .unwrap_or_else(|e| panic!("{}: send_chat on {channel_id} failed: {e}", self.username))
     }
 
     /// Drop the socket (the server fans out `Presence{false}` to friends)
@@ -304,10 +366,10 @@ impl Side {
         }
         self.with_main(|m| {
             out.push_str(&format!(
-                "  state: cached_msgs={} mailbox={} identities={} online={:?} notice={:?}\n",
+                "  state: cached_msgs={} held_mail={} locked={:?} online={:?} notice={:?}\n",
                 m.messages.get(&channel_id).map(|v| v.len()).unwrap_or(0),
-                m.mailbox.len(),
-                m.identities.len(),
+                guard(&self.store).held_mail().len(),
+                guard(&self.store).locked(msg_id),
                 m.online,
                 m.notice
             ));
@@ -323,7 +385,6 @@ impl Side {
 /// Minimal `.env` parser: `KEY=VALUE` lines, comments/blank lines skipped.
 /// Used by the live e2e test's `make-invite` spawn (the hermetic test mints
 /// codes straight into the DB and never reads `.env`).
-#[allow(dead_code)] // only the e2e binary consumes this; hermetic does not
 pub fn dotenv_vars(path: &Path) -> Vec<(String, String)> {
     let text =
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
