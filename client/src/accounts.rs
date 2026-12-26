@@ -271,7 +271,7 @@ impl DataDir {
         }
         // Older versions forgot the username at sign-out, so the proof of
         // ownership is the passphrase: only the owner's opens the keys.
-        let owned = if guard(store).has_keys() {
+        let owned = if guard(store).has_keys()? {
             let secrets = read_secrets(&self.secrets_path())?;
             secrets
                 .get(&format!("{PICKLE_SERVICE}/{}", account.username))

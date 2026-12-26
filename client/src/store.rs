@@ -23,7 +23,7 @@ use bysyc_common::protocol::{AttachmentMeta, MessageDto, MessageKind, MessagePag
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::accounts::{Home, create_private_file, restrict_file};
-use crate::crypto::Engine;
+use crate::crypto::{Engine, KeyStoreError};
 use crate::state::guard;
 use crate::state::trust::Pin;
 
@@ -243,10 +243,14 @@ impl Store {
             Connection::open(&target).map_err(|e| format!("open {}: {e}", path.display()))?;
         // WAL lets the read-only partner serve a consistent snapshot
         // alongside one writer, and NORMAL sync under WAL trades a crash's
-        // very last commits for far faster writes, fine for a cache
-        // (secrets live in their own file). Best-effort: a filesystem that
-        // cannot do WAL still works as before.
-        let _ = write.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        // very last commits for far faster writes, fine for a cache; what
+        // cannot be fetched again is written with [`Store::durable`]
+        // (secrets live in their own file). `fullfsync` makes a sync on macOS
+        // reach the disk itself. Best-effort: a filesystem that cannot do WAL
+        // still works as before.
+        let _ = write.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA fullfsync = ON;",
+        );
         run_migrations(&write).map_err(|e| format!("migrate {}: {e}", path.display()))?;
         // Open the read partner AFTER migrating so it observes the final
         // schema; `query_only = ON` turns any accidental write on this
@@ -279,8 +283,23 @@ impl Store {
     }
 
     /// Whether encryption keys are stored here.
-    pub(crate) fn has_keys(&self) -> bool {
-        self.pickle(crate::crypto::SCOPE_OLM_ACCOUNT).is_some()
+    pub(crate) fn has_keys(&self) -> Result<bool, String> {
+        let account = self.pickle(crate::crypto::SCOPE_OLM_ACCOUNT)?;
+        Ok(account.is_some())
+    }
+
+    /// Run `write` (one transaction) so that its commit survives a power
+    /// cut: key state, and mail the Instance forgets once it is acked.
+    fn durable(
+        &self,
+        write: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
+        let conn = guard(&self.write);
+        conn.execute_batch("PRAGMA synchronous = FULL")?;
+        let result = write(&conn);
+        // At worst every later write is this careful, too.
+        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
+        result
     }
 
     /// Guard on the read-only connection, for ad-hoc queries that should not
@@ -351,31 +370,22 @@ impl Store {
 
     /// Load the pickled blob stored under `scope` (e.g. an account-scoped
     /// pickle name C2 chooses).
-    pub fn pickle(&self, scope: &str) -> Option<Vec<u8>> {
+    pub fn pickle(&self, scope: &str) -> Result<Option<Vec<u8>>, String> {
         let conn = guard(&self.read);
         conn.prepare_cached("SELECT pickle FROM keys WHERE scope = ?1")
             .and_then(|mut stmt| stmt.query_row(params![scope], |r| r.get(0)))
             .optional()
-            .ok()
-            .flatten()
+            .map_err(|e| format!("keys: {e}"))
     }
 
     pub fn put_pickle(&self, scope: &str, pickle: &[u8]) -> Result<(), String> {
-        let conn = guard(&self.write);
-        conn.prepare_cached(
-            "INSERT INTO keys(scope, pickle) VALUES(?1, ?2)
-             ON CONFLICT(scope) DO UPDATE SET pickle = excluded.pickle",
-        )
-        .and_then(|mut stmt| stmt.execute(params![scope, pickle]))
-        .map_err(|e| format!("keys: {e}"))?;
-        Ok(())
+        self.put_pickle_batch(&[(scope, pickle)])
     }
 
     /// Persist several pickles in one transaction — the crypto engine's
     /// multi-table persist pays one WAL fsync instead of one per scope.
     pub fn put_pickle_batch(&self, puts: &[(&str, &[u8])]) -> Result<(), String> {
-        let conn = guard(&self.write);
-        let run = || -> rusqlite::Result<()> {
+        self.durable(|conn| {
             let tx = conn.unchecked_transaction()?;
             {
                 let mut stmt = conn.prepare_cached(
@@ -387,8 +397,8 @@ impl Store {
                 }
             }
             tx.commit()
-        };
-        run().map_err(|e| format!("keys: {e}"))
+        })
+        .map_err(|e| format!("keys: {e}"))
     }
 
     pub fn del_pickle(&self, scope: &str) -> Result<(), String> {
@@ -442,8 +452,8 @@ impl Store {
     /// Keep a mailbox item, or replace it by its opened form, until its
     /// session share is imported. It may be acked once this returned `Ok`.
     pub fn hold_mail(&self, mail: &HeldMail) -> Result<(), String> {
-        let conn = guard(&self.write);
-        let run = || -> rusqlite::Result<()> {
+        self.durable(|conn| {
+            let tx = conn.unchecked_transaction()?;
             conn.prepare_cached(
                 "INSERT OR REPLACE INTO held_mail(
                      item_id, sender_id, content, opened, created_at_ms)
@@ -462,9 +472,9 @@ impl Store {
                      ORDER BY item_id DESC LIMIT ?2)",
             )?
             .execute(params![mail.sender_id, MAX_HELD_MAIL])?;
-            Ok(())
-        };
-        run().map_err(|e| format!("held_mail: {e}"))
+            tx.commit()
+        })
+        .map_err(|e| format!("held_mail: {e}"))
     }
 
     /// Everything held, in arrival order.
@@ -922,32 +932,26 @@ impl Store {
 // ---------------------------------------------------------------------------
 
 /// Adapter that lets the engine (which holds `Arc<dyn KeyStore>`) pickle into
-/// the shared [`Store`]. Failures are logged and swallowed: the engine's
-/// contract wants `put` to be fire-and-forget, and a failed pickle write only
-/// costs a re-share after restart, never correctness of an in-flight message.
+/// the shared [`Store`].
 pub struct KeyStoreImpl(pub Arc<Mutex<Store>>);
 
 impl crate::crypto::KeyStore for KeyStoreImpl {
-    fn get(&self, scope: &str) -> Option<Vec<u8>> {
-        lock_store(&self.0).pickle(scope)
+    fn get(&self, scope: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        lock_store(&self.0).pickle(scope).map_err(KeyStoreError)
     }
 
-    fn put(&self, scope: &str, blob: &[u8]) {
-        if let Err(e) = lock_store(&self.0).put_pickle(scope, blob) {
-            eprintln!("[bysyc] pickle write failed ({scope}): {e}");
-        }
+    fn put(&self, scope: &str, blob: &[u8]) -> Result<(), KeyStoreError> {
+        let store = lock_store(&self.0);
+        store.put_pickle(scope, blob).map_err(KeyStoreError)
     }
 
-    fn put_batch(&self, puts: &[(&str, &[u8])]) {
-        if let Err(e) = lock_store(&self.0).put_pickle_batch(puts) {
-            eprintln!("[bysyc] pickle batch write failed: {e}");
-        }
+    fn put_batch(&self, puts: &[(&str, &[u8])]) -> Result<(), KeyStoreError> {
+        let store = lock_store(&self.0);
+        store.put_pickle_batch(puts).map_err(KeyStoreError)
     }
 
-    fn delete(&self, scope: &str) {
-        if let Err(e) = lock_store(&self.0).del_pickle(scope) {
-            eprintln!("[bysyc] pickle delete failed ({scope}): {e}");
-        }
+    fn delete(&self, scope: &str) -> Result<(), KeyStoreError> {
+        lock_store(&self.0).del_pickle(scope).map_err(KeyStoreError)
     }
 }
 
@@ -956,7 +960,7 @@ impl crate::crypto::KeyStore for KeyStoreImpl {
 pub fn bootstrap_engine(store: &Arc<Mutex<Store>>, username: &str) -> Result<Arc<Engine>, String> {
     let (home, has_keys) = {
         let s = guard(store);
-        (s.home().cloned(), s.has_keys())
+        (s.home().cloned(), s.has_keys()?)
     };
     let passphrase = home
         .ok_or("the local store belongs to no account")?
@@ -1158,6 +1162,39 @@ mod tests {
         assert_eq!(s.held_mail()[0], mail(1, 9, b"sealed", true));
         s.drop_held_mail(1).unwrap();
         assert_eq!(s.held_mail().len() as i64, MAX_HELD_MAIL);
+    }
+
+    /// Triggers note the sync level each write is made with (2 is FULL).
+    #[test]
+    fn keys_and_mail_are_synced_to_disk_and_messages_are_not() {
+        let s = tmp_store("sync-level");
+        for table in ["keys", "held_mail", "messages"] {
+            guard(&s.write)
+                .execute_batch(&format!(
+                    "CREATE TEMP TABLE IF NOT EXISTS seen(name, level);
+                     CREATE TEMP TRIGGER on_{table} AFTER INSERT ON main.{table} BEGIN
+                         INSERT INTO seen SELECT '{table}', synchronous FROM pragma_synchronous;
+                     END"
+                ))
+                .unwrap();
+        }
+        let level = || -> (String, i64) {
+            guard(&s.write)
+                .query_row("SELECT * FROM seen ORDER BY rowid DESC", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap()
+        };
+        s.append_message(&msg(1, 10)).unwrap();
+        assert_eq!(level(), ("messages".into(), 1));
+        s.put_pickle_batch(&[("scope", b"x")]).unwrap();
+        assert_eq!(level(), ("keys".into(), 2));
+        s.hold_mail(&mail(1, 9, b"x", false)).unwrap();
+        assert_eq!(level(), ("held_mail".into(), 2));
+        s.append_message(&msg(2, 10)).unwrap();
+        assert_eq!(level(), ("messages".into(), 1));
+        let fullfsync = guard(&s.write).query_row("PRAGMA fullfsync", [], |r| r.get::<_, i64>(0));
+        assert_eq!(fullfsync.unwrap(), 1);
     }
 
     #[test]

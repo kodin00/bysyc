@@ -10,23 +10,35 @@
 #[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// The [`KeyStore`] could not read or write. Find it in an engine error with
+/// `error.is::<KeyStoreError>()`: trying again later may work.
+#[derive(Debug, thiserror::Error)]
+#[error("key store: {0}")]
+pub struct KeyStoreError(pub String);
 
 /// Persistent byte-blob store the [`crate::crypto::Engine`] pickles into.
 ///
 /// The contract with the store crate (`client/src/store.rs`): one blob per
-/// `scope` string, last write wins, `get` returns the most recent `put`.
+/// `scope` string, last write wins, `get` returns the most recent `put`. A
+/// write that returns `Ok` survives a crash or power cut: the engine hands
+/// out a ciphertext only once the ratchet step behind it is stored.
 ///
 /// Implementations must be usable from multiple threads: the engine holds an
 /// `Arc<dyn KeyStore>` and calls through `&self`, so the trait requires
 /// `Send + Sync` (a `Mutex`-wrapped handle trivially satisfies both).
 pub trait KeyStore: Send + Sync {
-    /// Fetch the blob stored under `scope`, if any.
-    fn get(&self, scope: &str) -> Option<Vec<u8>>;
+    /// Fetch the blob stored under `scope`, if any. Failing to read is not
+    /// "none": the engine would start over with a new identity.
+    fn get(&self, scope: &str) -> Result<Option<Vec<u8>>, KeyStoreError>;
     /// Store `blob` under `scope`, replacing any previous value.
-    fn put(&self, scope: &str, blob: &[u8]);
+    fn put(&self, scope: &str, blob: &[u8]) -> Result<(), KeyStoreError>;
     /// Remove the blob under `scope`, if present.
-    fn delete(&self, scope: &str);
+    fn delete(&self, scope: &str) -> Result<(), KeyStoreError>;
     /// Store several scope/blob pairs in one atomic write — one transaction
     /// and a single commit where the backing store supports it (SQLite does).
     ///
@@ -35,10 +47,9 @@ pub trait KeyStore: Send + Sync {
     /// [`KeyStore::put`], so stores without a batch facility (and the test
     /// doubles) keep working; production stores should override it so a
     /// multi-table persist commits once.
-    fn put_batch(&self, puts: &[(&str, &[u8])]) {
-        for (scope, blob) in puts {
-            self.put(scope, blob);
-        }
+    fn put_batch(&self, puts: &[(&str, &[u8])]) -> Result<(), KeyStoreError> {
+        puts.iter()
+            .try_for_each(|(scope, blob)| self.put(scope, blob))
     }
 }
 
@@ -48,20 +59,30 @@ pub trait KeyStore: Send + Sync {
 /// code always persists through the app layer's real store.
 #[cfg(test)]
 #[derive(Default)]
-pub struct MemKeyStore(Mutex<HashMap<String, Vec<u8>>>);
+pub struct MemKeyStore {
+    blobs: Mutex<HashMap<String, Vec<u8>>>,
+    /// Refuse writes, like a full disk.
+    pub read_only: AtomicBool,
+}
 
 #[cfg(test)]
 impl KeyStore for MemKeyStore {
-    fn get(&self, scope: &str) -> Option<Vec<u8>> {
-        self.0.lock().unwrap().get(scope).cloned()
+    fn get(&self, scope: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        Ok(self.blobs.lock().unwrap().get(scope).cloned())
     }
 
-    fn put(&self, scope: &str, blob: &[u8]) {
-        self.0.lock().unwrap().insert(scope.into(), blob.to_vec());
+    fn put(&self, scope: &str, blob: &[u8]) -> Result<(), KeyStoreError> {
+        if self.read_only.load(Ordering::Relaxed) {
+            return Err(KeyStoreError("read-only".into()));
+        }
+        let mut blobs = self.blobs.lock().unwrap();
+        blobs.insert(scope.into(), blob.to_vec());
+        Ok(())
     }
 
-    fn delete(&self, scope: &str) {
-        self.0.lock().unwrap().remove(scope);
+    fn delete(&self, scope: &str) -> Result<(), KeyStoreError> {
+        self.blobs.lock().unwrap().remove(scope);
+        Ok(())
     }
 }
 
@@ -306,13 +327,14 @@ mod tests {
     #[test]
     fn mem_key_store_roundtrip() {
         let store = MemKeyStore::default();
-        assert_eq!(store.get("scope"), None);
-        store.put("scope", b"value");
-        assert_eq!(store.get("scope"), Some(b"value".to_vec()));
-        store.put("scope", b"value2");
-        assert_eq!(store.get("scope"), Some(b"value2".to_vec()));
-        store.delete("scope");
-        assert_eq!(store.get("scope"), None);
-        store.delete("scope"); // deleting a missing scope is a no-op
+        let get = || store.get("scope").unwrap();
+        assert_eq!(get(), None);
+        store.put("scope", b"value").unwrap();
+        assert_eq!(get(), Some(b"value".to_vec()));
+        store.put("scope", b"value2").unwrap();
+        assert_eq!(get(), Some(b"value2".to_vec()));
+        store.delete("scope").unwrap();
+        assert_eq!(get(), None);
+        store.delete("scope").unwrap(); // deleting a missing scope is a no-op
     }
 }

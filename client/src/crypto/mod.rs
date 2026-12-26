@@ -6,7 +6,7 @@
 //! - **Identity** — one Olm [`Account`] per device, pickled (encrypted with a
 //!   key derived from the caller-supplied passphrase) into the injected
 //!   [`KeyStore`] under the scope `olm_account`.
-//! - **OTKs** — `uploadable_otks(n)` returns `"{key_id}:{b64_pubkey}"`
+//! - **OTKs** — `unpublished_otks(n)` returns `"{key_id}:{b64_pubkey}"`
 //!   strings for `POST /keys/otk`. Peers claim one through the server and
 //!   use it to bootstrap an Olm session while we are offline.
 //! - **Olm sessions** — one ratchet per peer: the control channel over which
@@ -34,7 +34,8 @@
 //!
 //! Sending a chat message into channel `c`:
 //!
-//! 1. `engine.uploadable_otks(n)` at login; upload the returned strings.
+//! 1. `engine.unpublished_otks(n)` at login; upload the returned strings, then
+//!    `mark_otks_published`.
 //! 2. Before every send: `engine.prepare_outbound(c, recipients)` with the
 //!    accounts that may read the channel right now and their pinned keys. It
 //!    rotates the session if anyone holding it is not on that list, and
@@ -60,7 +61,7 @@ pub use envelope::Envelope;
 #[cfg(test)]
 pub(crate) use keys::MemKeyStore;
 pub(crate) use keys::SCOPE_OLM_ACCOUNT;
-pub use keys::{KeyStore, fingerprint};
+pub use keys::{KeyStore, KeyStoreError, fingerprint};
 pub use olm::prekey_identity;
 
 use std::collections::HashMap;
@@ -171,7 +172,7 @@ impl Engine {
     pub fn new(store: Arc<dyn KeyStore>, passphrase: String) -> anyhow::Result<Engine> {
         let pickle_key = derive_pickle_key(&passphrase, STORE_SALT);
 
-        let account = match store.get(SCOPE_OLM_ACCOUNT) {
+        let account = match store.get(SCOPE_OLM_ACCOUNT)? {
             Some(blob) => {
                 let pickle =
                     String::from_utf8(blob).context("stored olm account pickle is not utf-8")?;
@@ -244,7 +245,7 @@ impl Engine {
         // An unreadable table is one from before shares were tracked per
         // recipient; its sessions are not loaded either (above).
         let owed: Vec<OwedShare> = store
-            .get(SCOPE_PENDING_SHARES)
+            .get(SCOPE_PENDING_SHARES)?
             .and_then(|sealed| open_blob(&pickle_key, &sealed).ok())
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default();
@@ -292,8 +293,10 @@ impl Engine {
     /// The keys are marked as published immediately (they leave the
     /// `one_time_keys` view), so each call hands out fresh keys. The private
     /// halves stay in the account until a peer's prekey message consumes
-    /// them.
-    pub fn uploadable_otks(&self, n: usize) -> Vec<String> {
+    /// them. For tests; the app only offers keys it has stored
+    /// ([`Engine::unpublished_otks`]).
+    #[cfg(test)]
+    pub(crate) fn uploadable_otks(&self, n: usize) -> Vec<String> {
         if n == 0 {
             return Vec::new();
         }
@@ -308,16 +311,12 @@ impl Engine {
         wire.sort();
         inner.account.mark_keys_as_published();
         inner.dirty |= dirty::OLM_ACCOUNT;
-        // Persisting is best-effort: the keys still work unpickled even if
-        // this write fails, since the private halves live in the account.
-        if let Err(e) = self.persist(&mut inner) {
-            eprintln!("bysyc crypto: failed to persist account after OTK upload: {e}");
-        }
+        self.persist(&mut inner).unwrap();
         wire
     }
 
-    /// At least `n` one-time prekeys awaiting upload, in the wire format of
-    /// [`Engine::uploadable_otks`]. They stay unpublished until
+    /// At least `n` one-time prekeys awaiting upload, in the wire format
+    /// `"{key_id}:{b64_pubkey}"`. They stay unpublished until
     /// [`Engine::mark_otks_published`], so a failed upload offers the same
     /// keys again. The private halves are persisted before this returns;
     /// vodozemac keeps the newest 5000 of them, far above what an Instance
@@ -397,7 +396,9 @@ impl Engine {
     ///
     /// A ciphertext decrypts once. `commit` therefore runs with the
     /// plaintext *before* the advanced ratchet is persisted: if the process
-    /// dies in between, a redelivered item still decrypts.
+    /// dies in between, a redelivered item still decrypts. For the same reason
+    /// failing to persist is no failure to decrypt; the next operation, at
+    /// the latest the next encryption, stores the state.
     pub fn olm_decrypt_from(
         &self,
         peer_id: i64,
@@ -412,8 +413,7 @@ impl Engine {
         if let Ok(text) = &plaintext {
             commit(text);
         }
-        self.persist(&mut inner)
-            .context("persisting olm state after decrypt")?;
+        self.persist_logged(&mut inner, "decrypting an olm message");
         plaintext
     }
 
@@ -840,7 +840,10 @@ impl Engine {
     /// neither re-pickled nor rewritten, so a steady-state encrypt or decrypt
     /// costs one table write instead of the whole state. The dirty bits are
     /// cleared only after the batch goes through, so a failed persist is
-    /// retried by the next operation. The on-disk format (one blob per scope,
+    /// retried by the next operation, and an operation that advanced a
+    /// sending ratchet returns the error instead of its ciphertext: sent, it
+    /// could meet another one from the same position after a restart. The
+    /// on-disk format (one blob per scope,
     /// same record shapes) is unchanged.
     fn persist(&self, inner: &mut EngineInner) -> anyhow::Result<()> {
         let dirty = inner.dirty;
@@ -896,7 +899,7 @@ impl Engine {
             .iter()
             .map(|(scope, blob)| (*scope, blob.as_slice()))
             .collect();
-        self.store.put_batch(&batch);
+        self.store.put_batch(&batch)?;
         inner.dirty &= !dirty;
         Ok(())
     }
@@ -1027,7 +1030,7 @@ fn load_vec<T: serde::de::DeserializeOwned>(
     store: &dyn KeyStore,
     scope: &str,
 ) -> anyhow::Result<Option<Vec<T>>> {
-    match store.get(scope) {
+    match store.get(scope)? {
         None => Ok(None),
         Some(blob) => {
             Ok(Some(serde_json::from_slice(&blob).with_context(|| {
@@ -1505,12 +1508,53 @@ mod tests {
         assert!(bob.megolm_decrypt(7, ALICE, &ct).is_ok());
 
         // Session keys do not sit in the store in the clear.
-        let blob = alice_store.get(SCOPE_PENDING_SHARES).unwrap();
+        let blob = alice_store.get(SCOPE_PENDING_SHARES).unwrap().unwrap();
         assert!(!String::from_utf8_lossy(&blob).contains("session_key"));
 
         // A wrong passphrase must not silently mint a new identity.
         let err = Engine::new(alice_store, "wrong passphrase".into());
         assert!(err.is_err(), "wrong passphrase must fail loudly");
+    }
+
+    /// While the store refuses writes no ciphertext comes out, and none that
+    /// did shares its ratchet position with one made after a restart.
+    #[test]
+    fn nothing_is_encrypted_that_the_store_did_not_record() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const CH: i64 = 7;
+        let store = Arc::new(MemKeyStore::default());
+        let alice = Engine::new(store.clone(), PASS.into()).unwrap();
+        let bob = engine();
+        let (ak, bk) = (alice.identity_key(), bob.identity_key());
+        let (_, first) = alice.send(CH, &[(BOB, &bob)]);
+        assert_eq!(alice.deliver_owed(ALICE, CH, BOB, &bob), 1);
+
+        store.read_only.store(true, Relaxed);
+        for _ in 0..2 {
+            let refused = alice.megolm_encrypt(CH, CHAT).unwrap_err();
+            assert!(refused.is::<KeyStoreError>());
+            assert!(alice.olm_encrypt_to(BOB, &bk, None, "x").is_err());
+        }
+        assert!(Engine::new(store.clone(), PASS.into()).is_err());
+        // Reading goes on; what it changed is stored later.
+        let ct = bob.olm_encrypt_to(ALICE, &ak, None, "hi").unwrap();
+        assert_eq!(alice.open(BOB, &bk, &ct).unwrap(), "hi");
+
+        store.read_only.store(false, Relaxed);
+        let (_, second) = alice.megolm_encrypt(CH, CHAT).unwrap();
+        // That stored the Olm state left over from before, too.
+        let alice = Engine::new(store.clone(), PASS.into()).unwrap();
+        assert!(alice.open(BOB, &bk, &ct).is_err(), "opened before");
+        let olm = alice.olm_encrypt_to(BOB, &bk, None, "one").unwrap();
+        let alice = Engine::new(store, PASS.into()).unwrap();
+        let (_, third) = alice.megolm_encrypt(CH, CHAT).unwrap();
+        let olm2 = alice.olm_encrypt_to(BOB, &bk, None, "two").unwrap();
+
+        let index = |ct: &str| bob.megolm_decrypt(CH, ALICE, ct).unwrap().index;
+        assert_eq!([&first, &second, &third].map(|ct| index(ct)), [0, 3, 4]);
+        // An Olm message key opens one message only.
+        assert_eq!(bob.open(ALICE, &ak, &olm).unwrap(), "one");
+        assert_eq!(bob.open(ALICE, &ak, &olm2).unwrap(), "two");
     }
 
     /// The commit hook sees the plaintext before the ratchet is persisted,
@@ -1528,7 +1572,9 @@ mod tests {
         bob.olm_decrypt_from(ALICE, &ak, &ct, |text| {
             assert_eq!(text, "share");
             for scope in [SCOPE_OLM_ACCOUNT, SCOPE_OLM_SESSIONS] {
-                snapshot.put(scope, &store.get(scope).unwrap());
+                snapshot
+                    .put(scope, &store.get(scope).unwrap().unwrap())
+                    .unwrap();
             }
         })
         .unwrap();
@@ -1556,14 +1602,15 @@ mod tests {
                 (SCOPE_OLM_SESSIONS, "identity"),
                 (SCOPE_MEGOLM_OUT, "recipients"),
             ] {
-                let blob = e.store.get(scope).unwrap();
+                let blob = e.store.get(scope).unwrap().unwrap();
                 let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&blob).unwrap();
                 for row in &mut rows {
                     row.as_object_mut().unwrap().remove(field);
                 }
-                e.store.put(scope, &serde_json::to_vec(&rows).unwrap());
+                let blob = serde_json::to_vec(&rows).unwrap();
+                e.store.put(scope, &blob).unwrap();
             }
-            e.store.put(SCOPE_PENDING_SHARES, b"[]");
+            e.store.put(SCOPE_PENDING_SHARES, b"[]").unwrap();
             Engine::new(e.store.clone(), PASS.into()).unwrap()
         };
         let alice = downgrade(&alice);
@@ -1611,15 +1658,15 @@ mod tests {
             writes: Mutex<Vec<String>>,
         }
         impl KeyStore for Recording {
-            fn get(&self, scope: &str) -> Option<Vec<u8>> {
+            fn get(&self, scope: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
                 self.mem.get(scope)
             }
-            fn put(&self, scope: &str, blob: &[u8]) {
+            fn put(&self, scope: &str, blob: &[u8]) -> Result<(), KeyStoreError> {
                 self.writes.lock().unwrap().push(scope.to_string());
-                self.mem.put(scope, blob);
+                self.mem.put(scope, blob)
             }
-            fn delete(&self, scope: &str) {
-                self.mem.delete(scope);
+            fn delete(&self, scope: &str) -> Result<(), KeyStoreError> {
+                self.mem.delete(scope)
             }
         }
 

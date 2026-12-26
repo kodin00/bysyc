@@ -187,7 +187,7 @@ impl Sessions {
         let (data, account) = (self.data.clone(), account.clone());
         blocking(move || {
             let store = data.open_store(&account)?;
-            let fresh = !store.has_keys();
+            let fresh = !store.has_keys()?;
             let store = Arc::new(Mutex::new(store));
             let engine = bootstrap_engine(&store, &account.username)?;
             // Keys already here win: an Instance that was reset can hand out

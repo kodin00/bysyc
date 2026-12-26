@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use bysyc_common::protocol::{MailboxItem, MessageDto, WsClientBody, WsClientMsg};
 use eframe::egui::Context;
 
-use crate::crypto::{Engine, Envelope, prekey_identity};
+use crate::crypto::{Engine, Envelope, KeyStoreError, prekey_identity};
 use crate::store::{HeldMail, Locked, Store};
 
 use super::apply::{Opened, load_file_envelopes, open_message, retry_undecrypted};
@@ -435,20 +435,19 @@ impl CryptoWorker {
                 return;
             }
             // Before the ratchet moves on: it opens only once.
-            let stored = engine
-                .seal_local(text)
-                .map_err(|e| e.to_string())
-                .and_then(|sealed| {
+            match engine.seal_local(text) {
+                Ok(sealed) => {
                     let mail = HeldMail {
                         content: sealed,
                         opened: true,
                         ..mail.clone()
                     };
-                    guard(&self.store).hold_mail(&mail).map(|()| mail)
-                });
-            match stored {
-                Ok(mail) => opened = Some(mail),
-                Err(e) => eprintln!("bysyc: storing a session share failed: {e}"),
+                    if let Err(e) = guard(&self.store).hold_mail(&mail) {
+                        eprintln!("bysyc: storing a session share failed: {e}");
+                    }
+                    opened = Some(mail);
+                }
+                Err(e) => eprintln!("bysyc: sealing a session share failed: {e}"),
             }
         });
         if let Err(e) = decrypted {
@@ -526,12 +525,16 @@ impl CryptoWorker {
             });
             match allowed {
                 Some(true) => {
-                    match engine.megolm_import(channel_id, sender_id, &session_id, &session_key) {
+                    let imported =
+                        engine.megolm_import(channel_id, sender_id, &session_id, &session_key);
+                    if let Err(e) = &imported {
+                        eprintln!("bysyc: megolm import failed (channel {channel_id}): {e}");
+                    }
+                    match imported {
                         Ok(()) if !unlocked.contains(&channel_id) => unlocked.push(channel_id),
-                        Ok(()) => {}
-                        Err(e) => {
-                            eprintln!("bysyc: megolm import failed (channel {channel_id}): {e}")
-                        }
+                        // Would be gone after a restart: keep the mail.
+                        Err(e) if e.is::<KeyStoreError>() => continue,
+                        _ => {}
                     }
                 }
                 Some(false) => eprintln!(
@@ -972,6 +975,23 @@ mod tests {
         assert!(guard(&f.store).held_mail().is_empty());
         let msg = f.deliver(BOB, GENERAL, &content);
         assert_eq!(f.plaintext(msg).as_deref(), Some("hello guild"));
+    }
+
+    #[test]
+    fn a_session_key_is_held_until_it_is_stored() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bob = Peer::new(BOB);
+        let mut f = Fixture::new(&bob);
+        let msg = f.chat(&bob, DM, "hi");
+        let item = f.share(&bob, DM);
+        f.keys.read_only.store(true, Relaxed);
+        f.apply(WsServerBody::MailboxAppend(item));
+        assert_eq!(guard(&f.store).held_mail().len(), 1);
+
+        f.keys.read_only.store(false, Relaxed);
+        f.restart(&bob, vec![]);
+        assert_eq!(f.plaintext(msg).as_deref(), Some("hi"));
+        assert!(guard(&f.store).held_mail().is_empty());
     }
 
     #[test]
