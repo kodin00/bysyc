@@ -22,47 +22,84 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use bysyc_common::protocol::{MessageKind, WsServerBody, WsServerMsg};
+use bysyc_common::protocol::{CallSignalKind, ChannelKind, MessageKind, WsServerBody, WsServerMsg};
 use eframe::egui::Context;
 
-use crate::crypto::{Engine, Envelope};
-use crate::store::Store;
+use crate::crypto::{Engine, Envelope, MegolmError};
+use crate::store::{Locked, Store};
 
+use super::trust::Trust;
 use super::worker::{CryptoJob, stage_crypto_job};
 use super::{
-    ClientState, ConnStatus, MAX_PENDING_NEWCOMERS, MAX_PENDING_SIGNALS, MainState, Phase,
-    Selection, guard, push_capped,
+    ClientState, ConnStatus, IncomingSignal, MAX_PENDING_SIGNALS, MainState, Phase, Selection,
+    guard, push_capped,
 };
 
-/// Result of decrypting one message ciphertext into renderable text.
-pub(super) enum Decrypted {
-    Text(String),
-    /// A File envelope (C4): the caller stashes it into
-    /// [`MainState::file_meta`] and renders the "[file: …]" placeholder.
+/// What opening one message ciphertext led to.
+pub(super) enum Opened {
+    /// Readable; the text is stored.
+    Text,
+    /// A File envelope (C4), for [`MainState::file_meta`]; it and its
+    /// "[file: …]" text are stored.
     File(Envelope),
-    /// A Delete envelope: hide `target` (and the carrier).
-    Deleted(i64),
-    /// Could not decrypt or parse.
-    Failed,
+    /// A Delete envelope: the carrier is hidden, and so is its target if the
+    /// sender was entitled to that.
+    Deleted(Option<i64>),
+    /// No readable content; the store says why ([`Store::locked`]).
+    Locked(Locked),
 }
 
-/// Megolm-decrypt `content` from `sender` in `channel` and map the envelope
-/// to its renderable form. File envelopes come back whole so the caller can
-/// keep their key/nonce; their display text is [`file_row_text`].
-pub(super) fn decrypt_envelope_text(
+/// Megolm-decrypt the cached message `id` and persist the outcome: its text,
+/// its file envelope, the deletion it asks for, or why it stays unreadable.
+/// Touches engine and store only, the engine never with the store locked
+/// (it pickles into it) — safe to run with no state lock held.
+pub(super) fn open_message(
     engine: &Engine,
+    store: &Arc<Mutex<Store>>,
+    id: i64,
     channel: i64,
     sender: i64,
     content: &str,
-) -> Decrypted {
-    let Ok(plaintext) = engine.megolm_decrypt(channel, sender, "", content) else {
-        return Decrypted::Failed;
+) -> Opened {
+    let locked = |why| {
+        let _ = guard(store).set_locked(id, why);
+        Opened::Locked(why)
     };
-    match serde_json::from_str::<Envelope>(&plaintext) {
-        Ok(Envelope::Chat { text, .. }) => Decrypted::Text(text),
-        Ok(fe @ Envelope::File { .. }) => Decrypted::File(fe),
-        Ok(Envelope::Delete { target }) => Decrypted::Deleted(target),
-        Ok(Envelope::SessionShare { .. }) | Err(_) => Decrypted::Failed,
+    let plain = match engine.megolm_decrypt(channel, sender, content) {
+        Ok(plain) => plain,
+        Err(MegolmError::NoKey) => return Opened::Locked(Locked::WaitingForKey),
+        Err(MegolmError::BeforeKey) => return locked(Locked::BeforeKey),
+        Err(MegolmError::Invalid(_)) => return locked(Locked::Invalid),
+    };
+    let first_use =
+        guard(store).claim_megolm_position(channel, sender, &plain.session_id, plain.index, id);
+    match first_use {
+        Ok(true) => {}
+        Ok(false) => return locked(Locked::Invalid), // a copy of another message
+        Err(e) => {
+            eprintln!("bysyc: {e}");
+            return Opened::Locked(Locked::WaitingForKey); // not judged; retried later
+        }
+    }
+    match Envelope::from_json(&plain.text) {
+        Ok(Envelope::Chat { text, .. }) => {
+            let _ = guard(store).set_plaintext(id, &text);
+            Opened::Text
+        }
+        Ok(fe @ Envelope::File { .. }) => {
+            persist_file_envelope(store, id, &fe);
+            let _ = guard(store).set_plaintext(id, &file_row_text(&fe));
+            Opened::File(fe)
+        }
+        Ok(Envelope::Delete { target }) => {
+            let s = guard(store);
+            let honoured = s.delete_own_message(channel, sender, target) == Ok(true);
+            let _ = s.delete_message(id); // the carrier never renders
+            Opened::Deleted(honoured.then_some(target))
+        }
+        Ok(Envelope::SessionShare { .. } | Envelope::CallSignal { .. }) | Err(_) => {
+            locked(Locked::Invalid)
+        }
     }
 }
 
@@ -72,7 +109,7 @@ pub(super) fn decrypt_envelope_text(
 /// leave the `undecrypted` retry set once their plaintext lands. A failure
 /// only costs the chip after the next restart, so it is logged, not
 /// propagated.
-pub(super) fn persist_file_envelope(store: &Arc<Mutex<Store>>, msg_id: i64, fe: &Envelope) {
+fn persist_file_envelope(store: &Arc<Mutex<Store>>, msg_id: i64, fe: &Envelope) {
     if let Ok(json) = fe.to_json()
         && let Err(e) = guard(store).set_file_envelope(msg_id, &json)
     {
@@ -82,8 +119,7 @@ pub(super) fn persist_file_envelope(store: &Arc<Mutex<Store>>, msg_id: i64, fe: 
 
 /// File envelopes persisted for `channel_id` whose message row has no chip
 /// stashed yet (`known` = the ids already in `file_meta`). The restart half
-/// of [`MainState::backfill_plaintexts`]: persisted envelopes are the only
-/// thing that can bring a chip back once the row carries its placeholder
+/// of a backfill: persisted envelopes are the only thing that can bring a chip back once the row carries its placeholder
 /// plaintext. Store reads only — no state access.
 pub(super) fn load_file_envelopes(
     store: &Arc<Mutex<Store>>,
@@ -101,45 +137,33 @@ pub(super) fn load_file_envelopes(
     out
 }
 
-/// Retry decryption for every still-NULL row of `channel_id` (rows cached
-/// before the session share arrived), persisting plaintexts and file
-/// envelopes as they land. Engine calls first, store writes batched after —
-/// the engine pickles into the store while we hold no store lock (lock
-/// order state → engine → store). Returns the plaintexts written and the
-/// File envelopes stashed, for the caller to publish into `file_meta`.
-/// Touches engine and store only — safe to run with no state lock held.
-#[allow(clippy::type_complexity)]
+/// Retry every row of `channel_id` that waits for its key. Returns the File
+/// envelopes found and the messages deleted, for the caller to publish, plus
+/// whether anything changed at all.
 pub(super) fn retry_undecrypted(
     engine: &Engine,
     own_id: i64,
     store: &Arc<Mutex<Store>>,
     channel_id: i64,
-) -> (Vec<(i64, String)>, Vec<(i64, Envelope)>) {
+) -> (Vec<(i64, Envelope)>, Vec<i64>, bool) {
     let rows = guard(store).undecrypted(channel_id);
-    let mut texts: Vec<(i64, String)> = Vec::new();
-    let mut files: Vec<(i64, Envelope)> = Vec::new();
+    let (mut files, mut deleted, mut changed) = (Vec::new(), Vec::new(), false);
     for (id, sender, content) in rows {
         if sender == own_id {
             continue; // own rows get their plaintext from the send task
         }
-        match decrypt_envelope_text(engine, channel_id, sender, &content) {
-            Decrypted::Text(text) => texts.push((id, text)),
-            Decrypted::File(fe) => {
-                let line = file_row_text(&fe);
-                persist_file_envelope(store, id, &fe);
-                files.push((id, fe));
-                texts.push((id, line));
+        match open_message(engine, store, id, channel_id, sender, &content) {
+            Opened::Locked(Locked::WaitingForKey) => continue,
+            Opened::Text | Opened::Locked(_) => {}
+            Opened::File(fe) => files.push((id, fe)),
+            Opened::Deleted(target) => {
+                deleted.push(id);
+                deleted.extend(target);
             }
-            Decrypted::Deleted(_) | Decrypted::Failed => {}
         }
+        changed = true;
     }
-    if !texts.is_empty() {
-        let s = guard(store);
-        for (id, text) in &texts {
-            let _ = s.set_plaintext(*id, text);
-        }
-    }
-    (texts, files)
+    (files, deleted, changed)
 }
 
 /// One-liner shown for a File envelope row (also stored as the message
@@ -223,8 +247,9 @@ pub fn apply_server_msg(
             st.login_error = None;
             if let Phase::LoggedIn(m) = &mut st.phase {
                 // Reconnect resync: replace the server-owned world, keep
-                // local caches (messages, selection, voice, pending signals,
-                // crypto state).
+                // local caches (messages, selection, pending signals, crypto
+                // state). Who is in which Call follows as one `VoiceState`
+                // per occupied channel; one that emptied meanwhile has none.
                 m.online = friends.iter().filter(|f| f.online).map(|f| f.id).collect();
                 m.account = account;
                 m.friends = friends;
@@ -232,24 +257,26 @@ pub fn apply_server_msg(
                 m.outgoing_requests = outgoing_requests;
                 m.guilds = guilds;
                 m.dms = dm_channels;
-                m.mailbox = mailbox;
+                m.voice.clear();
                 m.connection = ConnStatus::Online;
                 m.validate_selection();
             } else {
-                let boot = st.pending_engine.take();
-                st.phase = Phase::LoggedIn(MainState::from_ready(
+                let engine = st.pending_engine.take();
+                let mut main = MainState::from_ready(
                     account,
                     friends,
                     incoming_requests,
                     outgoing_requests,
                     guilds,
                     dm_channels,
-                    mailbox,
-                    boot,
-                ));
+                    engine,
+                );
+                main.trust = Trust::load(store);
+                st.phase = Phase::LoggedIn(main);
             }
             if let Some(m) = st.main_mut() {
                 m.seed_world();
+                m.just_connected = true;
                 // Load the user's audio device picks (set in the settings
                 // view) so the call engine honours them when it next opens
                 // its cpal streams. None => system default.
@@ -266,7 +293,6 @@ pub fn apply_server_msg(
                 // from the previous session).
                 let username = m.account.username.clone();
                 let need_boot = m.engine.is_none();
-                let items = std::mem::take(&mut m.mailbox);
                 let loaded: Vec<i64> = m.loaded.iter().copied().collect();
                 if need_boot {
                     jobs.push(CryptoJob::EnsureEngine {
@@ -274,9 +300,11 @@ pub fn apply_server_msg(
                         username,
                     });
                 }
-                if !items.is_empty() {
-                    jobs.push(CryptoJob::Mailbox { generation, items });
-                }
+                // Even with no items: mail held from earlier may fit now.
+                jobs.push(CryptoJob::Mailbox {
+                    generation,
+                    items: mailbox,
+                });
                 for ch in loaded {
                     jobs.push(CryptoJob::Backfill {
                         generation,
@@ -288,7 +316,12 @@ pub fn apply_server_msg(
         WsServerBody::Message(dto) => {
             // v1 has no chat-routed control payloads; drop those, stage the
             // rest — the worker decrypts, persists and publishes the row.
-            if dto.kind != MessageKind::Control && st.main().is_some() {
+            if dto.kind != MessageKind::Control
+                && let Some(m) = st.main_mut()
+            {
+                if m.channel_peer_ids(dto.channel_id).is_none() {
+                    m.history.look_up(dto.channel_id);
+                }
                 jobs.push(CryptoJob::Chat { generation, dto });
             }
         }
@@ -310,10 +343,11 @@ pub fn apply_server_msg(
             });
         }
         WsServerBody::MailboxAppend(item) => {
-            if let Some(m) = st.main_mut() {
-                m.mailbox.push(item);
-                let items = std::mem::take(&mut m.mailbox);
-                jobs.push(CryptoJob::Mailbox { generation, items });
+            if st.main().is_some() {
+                jobs.push(CryptoJob::Mailbox {
+                    generation,
+                    items: vec![item],
+                });
             }
         }
         WsServerBody::Presence { account_id, online } => {
@@ -338,7 +372,7 @@ pub fn apply_server_msg(
         }
         WsServerBody::FriendRequested { from } => {
             if let Some(m) = st.main_mut() {
-                m.identities.insert(from.id, from.identity_key.clone());
+                m.learn_identity(from.id, &from.identity_key);
                 if !m.incoming_requests.iter().any(|a| a.id == from.id) {
                     m.incoming_requests.push(from);
                 }
@@ -346,7 +380,7 @@ pub fn apply_server_msg(
         }
         WsServerBody::FriendRequestAccepted { by } => {
             if let Some(m) = st.main_mut() {
-                m.identities.insert(by.id, by.identity_key.clone());
+                m.learn_identity(by.id, &by.identity_key);
                 m.outgoing_requests.retain(|a| a.id != by.id);
                 if !m.friends.iter().any(|a| a.id == by.id) {
                     if by.online {
@@ -359,27 +393,58 @@ pub fn apply_server_msg(
         WsServerBody::FriendRemoved { account_id } => {
             if let Some(m) = st.main_mut() {
                 m.friends.retain(|a| a.id != account_id);
-                m.dms.retain(|d| d.peer.id != account_id);
+                for gone in m.dms.extract_if(.., |d| d.peer.id == account_id) {
+                    m.history.retract(gone.channel.id);
+                }
                 m.online.remove(&account_id);
             }
         }
         WsServerBody::GuildJoined { guild } => {
             if let Some(m) = st.main_mut() {
-                let roster = m.guild_members.entry(guild.id).or_default();
-                roster.insert(guild.owner_id);
-                roster.insert(m.account.id);
-                match m.guilds.iter_mut().find(|g| g.id == guild.id) {
-                    Some(existing) => *existing = guild,
-                    None => m.guilds.push(guild),
+                for c in guild
+                    .channels
+                    .iter()
+                    .filter(|c| c.kind == ChannelKind::Text)
+                {
+                    m.history.announce(c.id, false);
+                }
+                m.upsert_guild(guild);
+                // Session shares for its channels may already be here.
+                jobs.push(CryptoJob::Mailbox {
+                    generation,
+                    items: vec![],
+                });
+            }
+        }
+        WsServerBody::DmOpened { dm } => {
+            if let Some(m) = st.main_mut() {
+                m.learn_identity(dm.peer.id, &dm.peer.identity_key);
+                if dm.peer.online {
+                    m.online.insert(dm.peer.id);
+                }
+                m.history.announce(dm.channel.id, true);
+                if !m.dms.iter().any(|d| d.channel.id == dm.channel.id) {
+                    m.dms.push(dm);
+                    m.recipients_changed = true;
+                    // Session shares for it may already be here.
+                    jobs.push(CryptoJob::Mailbox {
+                        generation,
+                        items: vec![],
+                    });
                 }
             }
         }
         WsServerBody::ChannelCreated { guild_id, channel } => {
             if let Some(m) = st.main_mut()
                 && let Some(g) = m.guilds.iter_mut().find(|g| g.id == guild_id)
-                && !g.channels.iter().any(|c| c.id == channel.id)
             {
-                g.channels.push(channel);
+                // Our own request may have listed it already.
+                if channel.kind == ChannelKind::Text {
+                    m.history.announce(channel.id, true);
+                }
+                if !g.channels.iter().any(|c| c.id == channel.id) {
+                    g.channels.push(channel);
+                }
             }
         }
         WsServerBody::ChannelDeleted {
@@ -387,6 +452,7 @@ pub fn apply_server_msg(
             channel_id,
         } => {
             if let Some(m) = st.main_mut() {
+                m.history.retract(channel_id);
                 for g in &mut m.guilds {
                     g.channels.retain(|c| c.id != channel_id);
                 }
@@ -397,34 +463,47 @@ pub fn apply_server_msg(
         }
         WsServerBody::MemberJoined { guild_id, account } => {
             if let Some(m) = st.main_mut() {
-                m.identities
-                    .insert(account.id, account.identity_key.clone());
+                m.learn_identity(account.id, &account.identity_key);
                 m.guild_members
                     .entry(guild_id)
                     .or_default()
                     .insert(account.id);
-                // Their session share may already sit in the mailbox.
-                if !m.mailbox.is_empty() {
-                    let items = std::mem::take(&mut m.mailbox);
-                    jobs.push(CryptoJob::Mailbox { generation, items });
+                if let Some(g) = m.guilds.iter_mut().find(|g| g.id == guild_id)
+                    && !g.members.is_empty()
+                {
+                    g.members.retain(|a| a.id != account.id);
+                    g.members.push(account);
                 }
-                if account.id != m.account.id {
-                    push_capped(
-                        &mut m.pending_newcomers,
-                        (guild_id, account.id),
-                        MAX_PENDING_NEWCOMERS,
-                    );
-                }
+                m.recipients_changed = true;
+                // Their session share may already be here.
+                jobs.push(CryptoJob::Mailbox {
+                    generation,
+                    items: vec![],
+                });
             }
         }
         WsServerBody::MemberLeft {
             guild_id,
             account_id,
         } => {
-            if let Some(m) = st.main_mut()
-                && let Some(roster) = m.guild_members.get_mut(&guild_id)
-            {
-                roster.remove(&account_id);
+            if let Some(m) = st.main_mut() {
+                if account_id == m.account.id {
+                    for left in m.guilds.extract_if(.., |g| g.id == guild_id) {
+                        for c in left.channels {
+                            m.history.retract(c.id);
+                        }
+                    }
+                    m.guild_members.remove(&guild_id);
+                    m.validate_selection();
+                } else {
+                    if let Some(roster) = m.guild_members.get_mut(&guild_id) {
+                        roster.remove(&account_id);
+                    }
+                    if let Some(g) = m.guilds.iter_mut().find(|g| g.id == guild_id) {
+                        g.members.retain(|a| a.id != account_id);
+                    }
+                }
+                m.recipients_changed = true;
             }
         }
         WsServerBody::VoiceState {
@@ -433,7 +512,7 @@ pub fn apply_server_msg(
         } => {
             if let Some(m) = st.main_mut() {
                 for p in &participants {
-                    m.identities.insert(p.id, p.identity_key.clone());
+                    m.learn_identity(p.id, &p.identity_key);
                 }
                 if participants.is_empty() {
                     m.voice.remove(&channel_id); // empty snapshot = call ended
@@ -448,11 +527,27 @@ pub fn apply_server_msg(
             kind,
         } => {
             if let Some(m) = st.main_mut() {
-                push_capped(
-                    &mut m.pending_signals,
-                    (from, call_id, kind),
-                    MAX_PENDING_SIGNALS,
-                );
+                match kind {
+                    CallSignalKind::Sealed { content } => jobs.push(CryptoJob::Signal {
+                        generation,
+                        from,
+                        call_id,
+                        content,
+                    }),
+                    // The only signal the Instance may send by itself; it can
+                    // end a ringing call, never a connected one.
+                    CallSignalKind::Hangup => push_capped(
+                        &mut m.pending_signals,
+                        IncomingSignal {
+                            from,
+                            call_id,
+                            kind,
+                            sealed: false,
+                        },
+                        MAX_PENDING_SIGNALS,
+                    ),
+                    _ => eprintln!("bysyc: ignoring an unsealed call signal"),
+                }
             }
         }
         WsServerBody::Error {
@@ -491,7 +586,6 @@ pub fn apply_server_msg(
 #[cfg(test)]
 mod apply_tests {
     use super::*;
-    use crate::state::EngineBoot;
     use crate::state::worker::{NO_WORKER, drain_staged};
     use bysyc_common::protocol::{
         AccountBrief, AccountInfo, CallSignalKind, ChannelInfo, ChannelKind, DmChannel, GuildInfo,
@@ -556,23 +650,6 @@ mod apply_tests {
         }
     }
 
-    /// In-memory `KeyStore` so a real engine can be staged without touching
-    /// disk (the crypto crate's `MemKeyStore` is test-gated to its own module).
-    #[derive(Default)]
-    struct TestKeys(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
-
-    impl crate::crypto::KeyStore for TestKeys {
-        fn get(&self, scope: &str) -> Option<Vec<u8>> {
-            self.0.lock().unwrap().get(scope).cloned()
-        }
-        fn put(&self, scope: &str, blob: &[u8]) {
-            self.0.lock().unwrap().insert(scope.into(), blob.to_vec());
-        }
-        fn delete(&self, scope: &str) {
-            self.0.lock().unwrap().remove(scope);
-        }
-    }
-
     /// A fresh world + gated worker. `NO_WORKER` is set on construction and
     /// never cleared (see its doc comment for why that is race-safe).
     struct Fixture {
@@ -622,7 +699,7 @@ mod apply_tests {
         }
     }
 
-    /// Ready with no staged engine stages exactly one `EnsureEngine` job, and
+    /// Ready with no staged engine stages an `EnsureEngine` job first, and
     /// every synchronous part of the world swap applied: account, friends,
     /// guilds, DMs, online seeded from the friend's `online` flag, identities
     /// seeded from every visible brief, and the connection marked Online.
@@ -644,10 +721,9 @@ mod apply_tests {
             f.with_main(|m| matches!(m.connection, ConnStatus::Online))
                 .unwrap_or(false)
         );
-        // seed_world ran: self + friend + DM peer identities are known.
-        assert_eq!(f.with_main(|m| m.identities.len()).unwrap_or(0), 2);
+        // seed_world ran: the friend's identity is pinned.
         assert!(
-            f.with_main(|m| m.identities.contains_key(&1) && m.identities.contains_key(&2))
+            f.with_main(|m| m.trust.key(2) == Some("identity-2"))
                 .unwrap_or(false)
         );
         // Guild roster seeded with owner + self.
@@ -659,13 +735,11 @@ mod apply_tests {
                 .unwrap_or(false)
         );
 
-        // Exactly EnsureEngine; nothing to backfill (no loaded channels yet).
+        // The engine first, then the mailbox (which also imports held
+        // shares); nothing to backfill (no loaded channels yet).
         let jobs = drain_jobs(&f.state);
-        assert_eq!(
-            jobs.len(),
-            1,
-            "Ready without an engine stages EnsureEngine only"
-        );
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+        assert!(matches!(jobs[1], CryptoJob::Mailbox { .. }));
         assert!(
             matches!(jobs[0], CryptoJob::EnsureEngine { generation: 0, ref username } if username == "me")
         );
@@ -676,13 +750,14 @@ mod apply_tests {
     #[test]
     fn ready_with_staged_engine_skips_ensure_engine() {
         let f = Fixture::new();
-        let engine = Engine::new(Arc::new(TestKeys::default()), "pass".into()).unwrap();
+        let engine = Engine::new(
+            Arc::new(crate::crypto::MemKeyStore::default()),
+            "pass".into(),
+        )
+        .unwrap();
         {
             let mut st = guard(&f.state);
-            st.pending_engine = Some(EngineBoot {
-                engine: Arc::new(engine),
-                outbound: HashSet::new(),
-            });
+            st.pending_engine = Some(Arc::new(engine));
         }
         f.apply(ready_world());
         assert!(
@@ -771,7 +846,7 @@ mod apply_tests {
             Some(2)
         );
         assert!(
-            f.with_main(|m| m.identities.contains_key(&3) && m.identities.contains_key(&4))
+            f.with_main(|m| m.trust.key(3).is_some() && m.trust.key(4).is_some())
                 .unwrap_or(false)
         );
 
@@ -784,6 +859,19 @@ mod apply_tests {
                 .unwrap_or(false),
             "empty snapshot clears the channel"
         );
+    }
+
+    /// The Instance only names occupied channels after a `Ready`.
+    #[test]
+    fn a_new_connection_starts_without_participants() {
+        let f = Fixture::new();
+        f.apply(ready_world());
+        f.apply(WsServerBody::VoiceState {
+            channel_id: 1001,
+            participants: vec![brief(2, "friend", true)],
+        });
+        f.apply(ready_world());
+        assert_eq!(f.with_main(|m| m.voice.len()), Some(0));
     }
 
     /// CallSignal entries are capped at `MAX_PENDING_SIGNALS` (128); the
@@ -806,9 +894,6 @@ mod apply_tests {
             f.with_main(|m| m.pending_signals.len()).unwrap_or(0),
             MAX_PENDING_SIGNALS
         );
-        let first_from = f
-            .with_main(|m| m.pending_signals.first().map(|(from, _, _)| *from))
-            .flatten();
         // One more push evicts the head (from == 2 in all of them, so check
         // the length stays capped instead).
         f.apply(WsServerBody::CallSignal {
@@ -822,46 +907,113 @@ mod apply_tests {
             "the cap holds"
         );
         assert!(
-            f.with_main(|m| m.pending_signals.last().map(|(from, _, _)| *from))
+            f.with_main(|m| m.pending_signals.last().map(|s| s.from))
                 .flatten()
                 == Some(9),
             "the newest push is at the tail"
         );
-        // Pin `first_from` so it is read even when the cap push above made it
-        // uninteresting — keeps the intent legible if MAX_PENDING_SIGNALS grows.
-        let _ = first_from;
     }
 
-    /// MemberJoined widens the guild roster, learns the identity, and queues
-    /// a newcomer share (the joiner is not us). With an empty mailbox no
-    /// Mailbox job is staged.
+    /// Only sealed signals reach a call; the one plaintext signal the
+    /// Instance may send is a hangup, marked as such.
     #[test]
-    fn member_join_widens_roster_and_queues_share() {
+    fn plaintext_call_signals_are_dropped() {
         let f = Fixture::new();
         f.apply(ready_world());
         drain_jobs(&f.state);
-
-        f.apply(WsServerBody::MemberJoined {
-            guild_id: 100,
-            account: brief(7, "newcomer", false),
+        let signal = |kind| {
+            f.apply(WsServerBody::CallSignal {
+                call_id: 200,
+                from: 2,
+                kind,
+            });
+        };
+        signal(CallSignalKind::Offer { sdp: "v=0".into() });
+        signal(CallSignalKind::Answer { sdp: "v=0".into() });
+        signal(CallSignalKind::Candidate {
+            candidate: "candidate:1".into(),
+            mid: None,
         });
-        assert!(
-            f.with_main(|m| m.guild_members.get(&100).is_some_and(|r| r.contains(&7)))
-                .unwrap_or(false)
-        );
-        assert!(
-            f.with_main(|m| m.identities.contains_key(&7))
-                .unwrap_or(false)
-        );
+        assert_eq!(f.with_main(|m| m.pending_signals.len()), Some(0));
+
+        signal(CallSignalKind::Hangup);
         assert_eq!(
-            f.with_main(|m| m.pending_newcomers.clone())
-                .unwrap_or_default(),
-            vec![(100, 7)]
+            f.with_main(|m| m.pending_signals.clone()),
+            Some(vec![IncomingSignal {
+                from: 2,
+                call_id: 200,
+                kind: CallSignalKind::Hangup,
+                sealed: false,
+            }])
         );
+        assert!(drain_jobs(&f.state).is_empty());
+
+        // Sealed ones are for the crypto worker to open.
+        signal(CallSignalKind::Sealed {
+            content: "ct".into(),
+        });
+        let jobs = drain_jobs(&f.state);
         assert!(
-            drain_jobs(&f.state).is_empty(),
-            "empty mailbox → no Mailbox job from MemberJoined"
+            matches!(&jobs[..], [CryptoJob::Signal { from: 2, call_id: 200, content, .. }] if content == "ct"),
+            "{jobs:?}"
         );
+    }
+
+    /// Joins and leaves keep the roster and the member list current and ask
+    /// for the session keys to be shared (or retired) accordingly.
+    #[test]
+    fn membership_events_update_the_roster_and_the_recipients() {
+        let f = Fixture::new();
+        f.apply(ready_world());
+        let mut listed = guild(300, 3);
+        listed.members = vec![brief(1, "me", true), brief(3, "owner", true)];
+        f.apply(WsServerBody::GuildJoined { guild: listed });
+        drain_jobs(&f.state);
+        let settle = || guard(&f.state).main_mut().unwrap().recipients_changed = false;
+        settle();
+
+        for guild_id in [100, 300] {
+            f.apply(WsServerBody::MemberJoined {
+                guild_id,
+                account: brief(7, "newcomer", false),
+            });
+        }
+        assert!(f.with_main(|m| m.recipients_changed).unwrap());
+        assert_eq!(
+            f.with_main(|m| (m.channel_peer_ids(1001), m.channel_peer_ids(3001))),
+            Some((Some(vec![2, 7]), Some(vec![3, 7])))
+        );
+        assert!(f.with_main(|m| m.trust.key(7).is_some()).unwrap());
+        assert!(
+            f.with_main(|m| m.guilds[0].members.is_empty()).unwrap(),
+            "one join does not make an unknown list a complete one"
+        );
+        // Shares they sent ahead of the event are looked at again.
+        assert!(
+            drain_jobs(&f.state)
+                .iter()
+                .all(|j| matches!(j, CryptoJob::Mailbox { .. }))
+        );
+
+        settle();
+        f.apply(WsServerBody::MemberLeft {
+            guild_id: 300,
+            account_id: 7,
+        });
+        assert!(f.with_main(|m| m.recipients_changed).unwrap());
+        assert_eq!(
+            f.with_main(|m| m.channel_peer_ids(3001)),
+            Some(Some(vec![3]))
+        );
+
+        // Leaving (or being removed) ourselves: the guild is gone.
+        settle();
+        f.apply(WsServerBody::MemberLeft {
+            guild_id: 300,
+            account_id: 1,
+        });
+        assert_eq!(f.with_main(|m| m.channel_peer_ids(3001)), Some(None));
+        assert!(f.with_main(|m| m.recipients_changed).unwrap());
     }
 
     /// A Chat message stages exactly one Chat job; a Control message is
@@ -908,10 +1060,9 @@ mod apply_tests {
         ));
     }
 
-    /// MailboxAppend takes the mailbox (drains it locally) and stages exactly
-    /// one Mailbox job carrying the full item batch.
+    /// MailboxAppend stages exactly one Mailbox job carrying the item.
     #[test]
-    fn mailbox_append_drains_and_stages_mailbox_job() {
+    fn mailbox_append_stages_mailbox_job() {
         let f = Fixture::new();
         f.apply(ready_world());
         drain_jobs(&f.state);
@@ -923,12 +1074,6 @@ mod apply_tests {
             created_at_ms: 1,
         };
         f.apply(WsServerBody::MailboxAppend(item.clone()));
-        // The synchronous path takes the mailbox before staging, so the live
-        // world holds nothing pending for the worker to drain.
-        assert!(
-            f.with_main(|m| m.mailbox.is_empty()).unwrap_or(false),
-            "MailboxAppend takes the mailbox before staging the job"
-        );
         let jobs = drain_jobs(&f.state);
         assert_eq!(jobs.len(), 1);
         match &jobs[0] {

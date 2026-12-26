@@ -10,23 +10,35 @@
 #[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// The [`KeyStore`] could not read or write. Find it in an engine error with
+/// `error.is::<KeyStoreError>()`: trying again later may work.
+#[derive(Debug, thiserror::Error)]
+#[error("key store: {0}")]
+pub struct KeyStoreError(pub String);
 
 /// Persistent byte-blob store the [`crate::crypto::Engine`] pickles into.
 ///
 /// The contract with the store crate (`client/src/store.rs`): one blob per
-/// `scope` string, last write wins, `get` returns the most recent `put`.
+/// `scope` string, last write wins, `get` returns the most recent `put`. A
+/// write that returns `Ok` survives a crash or power cut: the engine hands
+/// out a ciphertext only once the ratchet step behind it is stored.
 ///
 /// Implementations must be usable from multiple threads: the engine holds an
 /// `Arc<dyn KeyStore>` and calls through `&self`, so the trait requires
 /// `Send + Sync` (a `Mutex`-wrapped handle trivially satisfies both).
 pub trait KeyStore: Send + Sync {
-    /// Fetch the blob stored under `scope`, if any.
-    fn get(&self, scope: &str) -> Option<Vec<u8>>;
+    /// Fetch the blob stored under `scope`, if any. Failing to read is not
+    /// "none": the engine would start over with a new identity.
+    fn get(&self, scope: &str) -> Result<Option<Vec<u8>>, KeyStoreError>;
     /// Store `blob` under `scope`, replacing any previous value.
-    fn put(&self, scope: &str, blob: &[u8]);
+    fn put(&self, scope: &str, blob: &[u8]) -> Result<(), KeyStoreError>;
     /// Remove the blob under `scope`, if present.
-    fn delete(&self, scope: &str);
+    fn delete(&self, scope: &str) -> Result<(), KeyStoreError>;
     /// Store several scope/blob pairs in one atomic write — one transaction
     /// and a single commit where the backing store supports it (SQLite does).
     ///
@@ -35,10 +47,9 @@ pub trait KeyStore: Send + Sync {
     /// [`KeyStore::put`], so stores without a batch facility (and the test
     /// doubles) keep working; production stores should override it so a
     /// multi-table persist commits once.
-    fn put_batch(&self, puts: &[(&str, &[u8])]) {
-        for (scope, blob) in puts {
-            self.put(scope, blob);
-        }
+    fn put_batch(&self, puts: &[(&str, &[u8])]) -> Result<(), KeyStoreError> {
+        puts.iter()
+            .try_for_each(|(scope, blob)| self.put(scope, blob))
     }
 }
 
@@ -48,20 +59,30 @@ pub trait KeyStore: Send + Sync {
 /// code always persists through the app layer's real store.
 #[cfg(test)]
 #[derive(Default)]
-pub struct MemKeyStore(Mutex<HashMap<String, Vec<u8>>>);
+pub struct MemKeyStore {
+    blobs: Mutex<HashMap<String, Vec<u8>>>,
+    /// Refuse writes, like a full disk.
+    pub read_only: AtomicBool,
+}
 
 #[cfg(test)]
 impl KeyStore for MemKeyStore {
-    fn get(&self, scope: &str) -> Option<Vec<u8>> {
-        self.0.lock().unwrap().get(scope).cloned()
+    fn get(&self, scope: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        Ok(self.blobs.lock().unwrap().get(scope).cloned())
     }
 
-    fn put(&self, scope: &str, blob: &[u8]) {
-        self.0.lock().unwrap().insert(scope.into(), blob.to_vec());
+    fn put(&self, scope: &str, blob: &[u8]) -> Result<(), KeyStoreError> {
+        if self.read_only.load(Ordering::Relaxed) {
+            return Err(KeyStoreError("read-only".into()));
+        }
+        let mut blobs = self.blobs.lock().unwrap();
+        blobs.insert(scope.into(), blob.to_vec());
+        Ok(())
     }
 
-    fn delete(&self, scope: &str) {
-        self.0.lock().unwrap().remove(scope);
+    fn delete(&self, scope: &str) -> Result<(), KeyStoreError> {
+        self.blobs.lock().unwrap().remove(scope);
+        Ok(())
     }
 }
 
@@ -73,7 +94,8 @@ pub(crate) const SCOPE_OLM_SESSIONS: &str = "olm_sessions";
 pub(crate) const SCOPE_MEGOLM_OUT: &str = "megolm_out";
 /// Scope holding the serialized table of pickled inbound Megolm sessions.
 pub(crate) const SCOPE_MEGOLM_IN: &str = "megolm_in";
-/// Scope holding queued [`crate::crypto::PendingShare`]s not yet mailed out.
+/// Scope holding the [`crate::crypto::megolm::OwedShare`]s the Instance has
+/// not accepted yet (sealed with [`seal_blob`]).
 pub(crate) const SCOPE_PENDING_SHARES: &str = "pending_shares";
 
 /// Salt for deriving the key that encrypts pickles inside the local store.
@@ -104,6 +126,44 @@ pub(crate) fn derive_pickle_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
         acc = sha256(&buf);
     }
     acc
+}
+
+/// Encrypt a blob that holds raw session keys with the pickle key, for state
+/// vodozemac has no pickle for. AES-256-GCM, random nonce prepended.
+pub(crate) fn seal_blob(key: &[u8; 32], plain: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    let nonce: [u8; 12] = rand::random();
+    let sealed = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+        .encrypt(Nonce::from_slice(&nonce), plain)
+        .map_err(|e| anyhow::anyhow!("sealing local blob failed: {e}"))?;
+    Ok([nonce.as_slice(), &sealed].concat())
+}
+
+/// Open a [`seal_blob`] blob.
+pub(crate) fn open_blob(key: &[u8; 32], sealed: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    let (nonce, body) = sealed
+        .split_at_checked(12)
+        .ok_or_else(|| anyhow::anyhow!("sealed local blob is truncated"))?;
+    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+        .decrypt(Nonce::from_slice(nonce), body)
+        .map_err(|e| anyhow::anyhow!("opening local blob failed: {e}"))
+}
+
+/// The human-comparable form of a base64 Identity Key: 160 bits of
+/// `SHA-256(domain || key)` as ten groups of four hex digits.
+pub fn fingerprint(identity_key: &str) -> String {
+    let mut buf = b"bysyc.fingerprint.v1".to_vec();
+    buf.extend_from_slice(identity_key.trim().trim_end_matches('=').as_bytes());
+    let hex: Vec<String> = sha256(&buf)[..20]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| format!("{:02x}{:02x}", c[0], c[1]))
+        .collect();
+    hex.join(" ")
 }
 
 /// SHA-256, FIPS 180-4, self-contained so the crate needs no `sha2` dep.
@@ -244,15 +304,37 @@ mod tests {
     }
 
     #[test]
+    fn sealed_blob_roundtrips_and_detects_tampering() {
+        let key = derive_pickle_key("p", STORE_SALT);
+        let sealed = seal_blob(&key, b"session key").unwrap();
+        assert_eq!(open_blob(&key, &sealed).unwrap(), b"session key");
+        let mut bad = sealed.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(open_blob(&key, &bad).is_err());
+        assert!(open_blob(&key, b"short").is_err());
+        assert!(open_blob(&derive_pickle_key("q", STORE_SALT), &sealed).is_err());
+    }
+
+    #[test]
+    fn fingerprint_is_grouped_and_key_specific() {
+        let a = fingerprint("aaaa");
+        assert_eq!(a.split(' ').count(), 10);
+        assert!(a.split(' ').all(|g| g.len() == 4));
+        assert_eq!(a, fingerprint(" aaaa= "), "padding is not identity");
+        assert_ne!(a, fingerprint("aaab"));
+    }
+
+    #[test]
     fn mem_key_store_roundtrip() {
         let store = MemKeyStore::default();
-        assert_eq!(store.get("scope"), None);
-        store.put("scope", b"value");
-        assert_eq!(store.get("scope"), Some(b"value".to_vec()));
-        store.put("scope", b"value2");
-        assert_eq!(store.get("scope"), Some(b"value2".to_vec()));
-        store.delete("scope");
-        assert_eq!(store.get("scope"), None);
-        store.delete("scope"); // deleting a missing scope is a no-op
+        let get = || store.get("scope").unwrap();
+        assert_eq!(get(), None);
+        store.put("scope", b"value").unwrap();
+        assert_eq!(get(), Some(b"value".to_vec()));
+        store.put("scope", b"value2").unwrap();
+        assert_eq!(get(), Some(b"value2".to_vec()));
+        store.delete("scope").unwrap();
+        assert_eq!(get(), None);
+        store.delete("scope").unwrap(); // deleting a missing scope is a no-op
     }
 }

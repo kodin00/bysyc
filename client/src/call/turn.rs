@@ -10,7 +10,11 @@
 //!   candidate we advertise, `XOR-MAPPED-ADDRESS` the srflx one),
 //! * `CreatePermission` + `ChannelBind` per peer address, `ChannelData`
 //!   wrapping for outgoing relayed traffic and unwrapping for incoming,
-//! * `Refresh` at half the granted lifetime.
+//! * `Refresh` at half the granted lifetime, and every channel rebound
+//!   before its permission (5 minutes) lapses,
+//! * a new allocation when the server drops ours. An allocation belongs to
+//!   the username that made it, so credentials handed in later
+//!   ([`TurnClient::update_credentials`]) only serve the next one.
 //!
 //! All crypto (MD5, SHA-1, HMAC-SHA1, CRC32) is hand-rolled and covered by
 //! RFC 1321 / RFC 2202 test vectors at the bottom of this file — the crate
@@ -23,7 +27,7 @@
 //! drains with [`TurnClient::take_sends`] after every interaction.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -277,7 +281,8 @@ impl StunBuilder {
     }
 
     fn xor_peer_address(self, addr: SocketAddr) -> Self {
-        self.attr(ATTR_XOR_PEER_ADDRESS, &encode_xor_address(addr))
+        let value = encode_xor_address(addr, &self.trans_id);
+        self.attr(ATTR_XOR_PEER_ADDRESS, &value)
     }
 
     fn channel_number(self, number: u16) -> Self {
@@ -332,58 +337,28 @@ impl StunBuilder {
     }
 }
 
-/// `XOR-*-ADDRESS` value bytes for `addr` (IPv4/IPv6, RFC 5389 §15.2).
-fn encode_xor_address(addr: SocketAddr) -> Vec<u8> {
-    let port = addr.port() ^ ((u16::from(STUN_MAGIC[0]) << 8) | u16::from(STUN_MAGIC[1]));
-    let (family, xip): (u8, Vec<u8>) = match addr.ip() {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            (
-                0x01,
-                vec![
-                    o[0] ^ STUN_MAGIC[0],
-                    o[1] ^ STUN_MAGIC[1],
-                    o[2] ^ STUN_MAGIC[2],
-                    o[3] ^ STUN_MAGIC[3],
-                ],
-            )
-        }
-        std::net::IpAddr::V6(v6) => {
-            // XOR with the magic cookie plus its RFC 5389 expansion.
-            let xor_key: [u8; 16] = [
-                0x21,
-                0x12,
-                0xA4,
-                0x42,
-                STUN_MAGIC[0],
-                STUN_MAGIC[1],
-                STUN_MAGIC[2],
-                STUN_MAGIC[3],
-                STUN_MAGIC[0],
-                STUN_MAGIC[1],
-                STUN_MAGIC[2],
-                STUN_MAGIC[3],
-                STUN_MAGIC[0],
-                STUN_MAGIC[1],
-                STUN_MAGIC[2],
-                STUN_MAGIC[3],
-            ];
-            (
-                0x02,
-                v6.octets()
-                    .iter()
-                    .zip(xor_key.iter())
-                    .map(|(a, b)| a ^ b)
-                    .collect(),
-            )
-        }
+/// `XOR-*-ADDRESS` value bytes for `addr` in the message `trans_id`
+/// (IPv4/IPv6, RFC 5389 §15.2).
+fn encode_xor_address(addr: SocketAddr, trans_id: &[u8; 12]) -> Vec<u8> {
+    let key = xor_key(trans_id);
+    let (family, ip) = match addr.ip() {
+        IpAddr::V4(v4) => (0x01, v4.octets().to_vec()),
+        IpAddr::V6(v6) => (0x02, v6.octets().to_vec()),
     };
-    let mut out = Vec::with_capacity(4 + xip.len());
-    out.push(0);
-    out.push(family);
-    out.extend_from_slice(&port.to_be_bytes());
-    out.extend_from_slice(&xip);
+    let port = addr.port().to_be_bytes();
+    let mut out = vec![0, family];
+    out.extend(port.iter().zip(&key).map(|(a, b)| a ^ b));
+    out.extend(ip.iter().zip(&key).map(|(a, b)| a ^ b));
     out
+}
+
+/// What addresses are XORed with: the magic cookie, then the transaction id
+/// (IPv4 addresses and ports only reach the cookie).
+fn xor_key(trans_id: &[u8; 12]) -> [u8; 16] {
+    let mut key = [0; 16];
+    key[..4].copy_from_slice(&STUN_MAGIC);
+    key[4..].copy_from_slice(trans_id);
+    key
 }
 
 /// Decoded STUN message (minimal surface we need).
@@ -454,44 +429,17 @@ impl<'a> StunMsg<'a> {
     }
 
     fn xor_addr(&self, want: u16) -> Option<SocketAddr> {
+        let key = xor_key(&self.trans_id);
         let v = self.attr(want)?;
-        if v.len() < 4 {
-            return None;
+        let (&[_, family, p0, p1], ip) = v.split_first_chunk()?;
+        let port = u16::from_be_bytes([p0 ^ key[0], p1 ^ key[1]]);
+        let mut o = [0u8; 16];
+        for (i, byte) in ip.iter().zip(&key).map(|(a, b)| a ^ b).enumerate() {
+            o[i] = byte;
         }
-        let port = u16::from_be_bytes([v[2], v[3]])
-            ^ ((u16::from(STUN_MAGIC[0]) << 8) | u16::from(STUN_MAGIC[1]));
-        let ip = match (v[1], v.len()) {
-            (0x01, l) if l >= 8 => std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                v[4] ^ STUN_MAGIC[0],
-                v[5] ^ STUN_MAGIC[1],
-                v[6] ^ STUN_MAGIC[2],
-                v[7] ^ STUN_MAGIC[3],
-            )),
-            (0x02, l) if l >= 20 => {
-                let xor_key: [u8; 16] = [
-                    0x21,
-                    0x12,
-                    0xA4,
-                    0x42,
-                    STUN_MAGIC[0],
-                    STUN_MAGIC[1],
-                    STUN_MAGIC[2],
-                    STUN_MAGIC[3],
-                    STUN_MAGIC[0],
-                    STUN_MAGIC[1],
-                    STUN_MAGIC[2],
-                    STUN_MAGIC[3],
-                    STUN_MAGIC[0],
-                    STUN_MAGIC[1],
-                    STUN_MAGIC[2],
-                    STUN_MAGIC[3],
-                ];
-                let mut o = [0u8; 16];
-                for i in 0..16 {
-                    o[i] = v[4 + i] ^ xor_key[i];
-                }
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(o))
-            }
+        let ip = match (family, ip.len()) {
+            (0x01, 4..) => IpAddr::from([o[0], o[1], o[2], o[3]]),
+            (0x02, 16..) => IpAddr::from(o),
             _ => return None,
         };
         Some(SocketAddr::new(ip, port))
@@ -523,6 +471,18 @@ fn decode_channel_data(buf: &[u8]) -> Option<(u16, &[u8])> {
     Some((number, &buf[4..4 + len]))
 }
 
+fn lifetime_of(msg: &StunMsg) -> Option<Duration> {
+    let secs = msg.attr(ATTR_LIFETIME)?.try_into().ok()?;
+    Some(Duration::from_secs(u64::from(u32::from_be_bytes(secs))))
+}
+
+/// When credentials of the form `"<unix seconds>:<id>"` (the TURN REST API
+/// convention) stop working. `None` for any other username: long-lived.
+pub fn credentials_expiry(username: &str) -> Option<Duration> {
+    let (expiry, _) = username.split_once(':')?;
+    expiry.parse().ok().map(Duration::from_secs)
+}
+
 // ---------------------------------------------------------------------------
 // TURN client state machine
 // ---------------------------------------------------------------------------
@@ -542,8 +502,8 @@ enum AllocState {
 enum ReqKind {
     Allocate,
     Refresh,
-    Permission,
-    Bind,
+    Permission(SocketAddr),
+    Bind(SocketAddr, u16),
 }
 
 struct PendingReq {
@@ -555,6 +515,8 @@ struct PendingReq {
     sent_at: Instant,
     rto: Duration,
     attempts: u8,
+    /// How often the server already asked this request to authenticate anew.
+    challenges: u8,
 }
 
 /// A TURN-server packet carrying application data from a peer.
@@ -566,6 +528,14 @@ pub struct TurnPacket {
 
 const REQUESTED_LIFETIME_SECS: u32 = 600;
 const MAX_ATTEMPTS: u8 = 4;
+/// Answer at most this many 401/438 responses in a row to one request.
+const MAX_CHALLENGES: u8 = 2;
+/// Permissions last 5 minutes (RFC 5766 §8); a ChannelBind renews both the
+/// permission and the channel.
+const REBIND_EVERY: Duration = Duration::from_secs(4 * 60);
+/// A refused or unanswered permission or bind is requested again after this;
+/// until it works the peer is sent to without a channel.
+const REBIND_RETRY: Duration = Duration::from_secs(10);
 const FIRST_RTO: Duration = Duration::from_millis(500);
 
 /// Client-side TURN allocation on the shared call socket. One instance per
@@ -576,6 +546,8 @@ pub struct TurnClient {
     server: SocketAddr,
     username: String,
     password: String,
+    /// Newer credentials, for the next allocation.
+    next_credentials: Option<(String, String)>,
     realm: Option<String>,
     nonce: Option<String>,
     state: AllocState,
@@ -583,13 +555,16 @@ pub struct TurnClient {
     mapped: Option<SocketAddr>,
     lifetime: Duration,
     refresh_at: Option<Instant>,
+    rebind_at: Option<Instant>,
     pending: Vec<PendingReq>,
     /// Peer IPs with a permission installed or requested (TURN permissions
     /// are per-IP, not per-port).
-    perms_requested: HashSet<std::net::IpAddr>,
+    perms_requested: HashSet<IpAddr>,
     /// peer address → channel number (bound or optimistically being bound).
     channel_of: HashMap<SocketAddr, u16>,
     channel_peer: HashMap<u16, SocketAddr>,
+    /// Peers whose channel or permission failed → when to ask again.
+    unbound: HashMap<SocketAddr, Instant>,
     next_channel: u16,
     /// Bytes waiting for the engine to send on the socket.
     outbox: Vec<Vec<u8>>,
@@ -601,6 +576,7 @@ impl TurnClient {
             server,
             username,
             password,
+            next_credentials: None,
             realm: None,
             nonce: None,
             state: AllocState::Idle,
@@ -608,10 +584,12 @@ impl TurnClient {
             mapped: None,
             lifetime: Duration::from_secs(REQUESTED_LIFETIME_SECS as u64),
             refresh_at: None,
+            rebind_at: None,
             pending: Vec::new(),
             perms_requested: HashSet::new(),
             channel_of: HashMap::new(),
             channel_peer: HashMap::new(),
+            unbound: HashMap::new(),
             next_channel: 0x4000,
             outbox: Vec::new(),
         }
@@ -627,17 +605,51 @@ impl TurnClient {
         if self.state != AllocState::Idle {
             return Vec::new();
         }
+        self.allocate();
+        self.take_sends()
+    }
+
+    /// Credentials fetched while the call was running. They are kept for the
+    /// next allocation, which starts right away if there is no working one.
+    pub fn update_credentials(&mut self, username: String, password: String) {
+        self.next_credentials = Some((username, password));
+        if self.state == AllocState::Failed {
+            self.allocate();
+        }
+    }
+
+    /// Ask for a (new) allocation. The server knows nothing of our channels
+    /// and permissions on it.
+    fn allocate(&mut self) {
+        if let Some((username, password)) = self.next_credentials.take() {
+            self.username = username;
+            self.password = password;
+        }
         self.state = AllocState::Allocating;
-        let (wire, id) = self.build_allocate(false);
+        self.relay = None;
+        self.mapped = None;
+        self.refresh_at = None;
+        self.rebind_at = None;
+        self.pending.clear();
+        self.perms_requested.clear();
+        self.channel_of.clear();
+        self.channel_peer.clear();
+        self.unbound.clear();
+        let request = self.build_allocate(false);
+        self.send_request(ReqKind::Allocate, request, 0);
+    }
+
+    fn send_request(&mut self, kind: ReqKind, (wire, id): (Vec<u8>, [u8; 12]), challenges: u8) {
         self.pending.push(PendingReq {
-            kind: ReqKind::Allocate,
+            kind,
             trans_id: id,
             wire: wire.clone(),
             sent_at: Instant::now(),
             rto: FIRST_RTO,
             attempts: 1,
+            challenges,
         });
-        vec![wire]
+        self.outbox.push(wire);
     }
 
     /// Long-term-credential key: `MD5(username ":" realm ":" password)`.
@@ -705,88 +717,81 @@ impl TurnClient {
         let error = if is_success { None } else { msg.error_code() };
 
         let req = self.pending.remove(pos);
-        match req.kind {
-            ReqKind::Allocate => self.on_allocate_response(&msg, error),
-            ReqKind::Refresh => self.on_refresh_response(&msg, error),
-            // Permissions/binds were installed optimistically; failures just
-            // mean relayed traffic to that peer may drop until retried by
-            // ICE connectivity checks.
-            ReqKind::Permission | ReqKind::Bind => {}
+        // 401 (RFC 5389 long-term credential dance: the anonymous probe is
+        // rejected with realm + nonce) or 438 (stale nonce): learn them and
+        // send the same request again, signed anew.
+        if matches!(error, Some(401 | 438))
+            && req.challenges < MAX_CHALLENGES
+            && let Some(nonce) = msg.str_attr(ATTR_NONCE)
+        {
+            self.nonce = Some(nonce.to_string());
+            if let Some(realm) = msg.str_attr(ATTR_REALM) {
+                self.realm = Some(realm.to_string());
+            }
+            if self.realm.is_some() {
+                let again = self.build(req.kind);
+                self.send_request(req.kind, again, req.challenges + 1);
+                return None;
+            }
+        }
+        match (req.kind, error) {
+            (ReqKind::Allocate, None) => self.on_allocated(&msg),
+            (ReqKind::Allocate, Some(_)) => self.state = AllocState::Failed,
+            (ReqKind::Refresh, None) => {
+                if let Some(granted) = lifetime_of(&msg) {
+                    self.lifetime = granted;
+                }
+                self.refresh_at = Some(Instant::now() + self.lifetime / 2);
+            }
+            // The allocation is gone (437), or its credentials no longer
+            // count (401/441): start over.
+            (ReqKind::Refresh, Some(_)) => self.allocate(),
+            // A bind also installs the permission.
+            (ReqKind::Bind(peer, _), None) => {
+                self.unbound.remove(&peer);
+            }
+            (ReqKind::Permission(_), None) => {}
+            (ReqKind::Permission(peer) | ReqKind::Bind(peer, _), Some(_)) => {
+                self.unbound.insert(peer, Instant::now() + REBIND_RETRY);
+            }
         }
         None
     }
 
-    fn on_allocate_response(&mut self, msg: &StunMsg, error: Option<u16>) {
-        match error {
-            // 401 dance (RFC 5389 long-term credential): the anonymous probe
-            // was rejected carrying realm + nonce; rebuild the Allocate with
-            // USERNAME/REALM/NONCE + MESSAGE-INTEGRITY keyed on
-            // MD5(user:realm:pass) (see `key`). 438 (stale nonce) takes the
-            // same arm — learn the fresh nonce, retry once.
-            Some(401) | Some(438) => {
-                if let Some(r) = msg.str_attr(ATTR_REALM) {
-                    self.realm = Some(r.to_string());
-                }
-                if let Some(n) = msg.str_attr(ATTR_NONCE) {
-                    self.nonce = Some(n.to_string());
-                }
-                if self.realm.is_some() && self.nonce.is_some() {
-                    let (wire, id) = self.build_allocate(true);
-                    self.pending.push(PendingReq {
-                        kind: ReqKind::Allocate,
-                        trans_id: id,
-                        wire: wire.clone(),
-                        sent_at: Instant::now(),
-                        rto: FIRST_RTO,
-                        attempts: 1,
-                    });
-                    self.outbox.push(wire);
-                } else {
-                    self.state = AllocState::Failed;
-                }
+    fn on_allocated(&mut self, msg: &StunMsg) {
+        let Some(relay) = msg.xor_addr(ATTR_XOR_RELAYED_ADDRESS) else {
+            self.state = AllocState::Failed;
+            return;
+        };
+        self.relay = Some(relay);
+        self.mapped = msg.xor_addr(ATTR_XOR_MAPPED_ADDRESS);
+        self.lifetime =
+            lifetime_of(msg).unwrap_or(Duration::from_secs(u64::from(REQUESTED_LIFETIME_SECS)));
+        let now = Instant::now();
+        self.refresh_at = Some(now + self.lifetime / 2);
+        self.rebind_at = Some(now + REBIND_EVERY);
+        self.state = AllocState::Ready;
+    }
+
+    /// One request of `kind`, signed with the current realm and nonce.
+    fn build(&self, kind: ReqKind) -> (Vec<u8>, [u8; 12]) {
+        match kind {
+            ReqKind::Allocate => self.build_allocate(true),
+            ReqKind::Refresh => {
+                self.authed_request(TYPE_REFRESH_REQ, |b| b.lifetime(REQUESTED_LIFETIME_SECS))
             }
-            Some(_) => self.state = AllocState::Failed,
-            None => {
-                let relay = msg.xor_addr(ATTR_XOR_RELAYED_ADDRESS);
-                let mapped = msg.xor_addr(ATTR_XOR_MAPPED_ADDRESS);
-                let Some(relay) = relay else {
-                    self.state = AllocState::Failed;
-                    return;
-                };
-                self.relay = Some(relay);
-                self.mapped = mapped;
-                let granted = msg
-                    .attr(ATTR_LIFETIME)
-                    .and_then(|v| v.try_into().ok())
-                    .map(u32::from_be_bytes)
-                    .unwrap_or(REQUESTED_LIFETIME_SECS);
-                self.lifetime = Duration::from_secs(granted as u64);
-                self.refresh_at = Some(Instant::now() + self.lifetime / 2);
-                self.state = AllocState::Ready;
+            ReqKind::Permission(peer) => {
+                self.authed_request(TYPE_PERMISSION_REQ, |b| b.xor_peer_address(peer))
             }
+            ReqKind::Bind(peer, number) => self.authed_request(TYPE_BIND_REQ, |b| {
+                b.channel_number(number).xor_peer_address(peer)
+            }),
         }
     }
 
-    fn on_refresh_response(&mut self, msg: &StunMsg, error: Option<u16>) {
-        if error.is_none() {
-            if let Some(granted) = msg
-                .attr(ATTR_LIFETIME)
-                .and_then(|v| v.try_into().ok())
-                .map(u32::from_be_bytes)
-            {
-                self.lifetime = Duration::from_secs(granted as u64);
-            }
-            self.refresh_at = Some(Instant::now() + self.lifetime / 2);
-        } else if error == Some(438) {
-            // Stale nonce: learn the fresh one and retry once.
-            if let Some(n) = msg.str_attr(ATTR_NONCE) {
-                self.nonce = Some(n.to_string());
-            }
-            if let Some(r) = msg.str_attr(ATTR_REALM) {
-                self.realm = Some(r.to_string());
-            }
-            self.refresh_now();
-        }
+    fn request(&mut self, kind: ReqKind) {
+        let request = self.build(kind);
+        self.send_request(kind, request, 0);
     }
 
     /// Wrap one outgoing relayed datagram. Lazily requests permission +
@@ -801,18 +806,7 @@ impl TurnClient {
         let had_channel = self.channel_of.contains_key(&dest);
         if !self.perms_requested.contains(&dest.ip()) {
             self.perms_requested.insert(dest.ip());
-            let (wire, id) = self.authed_request(ReqKind::Permission, TYPE_PERMISSION_REQ, |b| {
-                b.xor_peer_address(dest)
-            });
-            self.pending.push(PendingReq {
-                kind: ReqKind::Permission,
-                trans_id: id,
-                wire: wire.clone(),
-                sent_at: Instant::now(),
-                rto: FIRST_RTO,
-                attempts: 1,
-            });
-            self.outbox.push(wire);
+            self.request(ReqKind::Permission(dest));
         }
 
         if !self.channel_of.contains_key(&dest) && self.next_channel < 0x7FFF {
@@ -820,22 +814,13 @@ impl TurnClient {
             self.next_channel += 1;
             self.channel_of.insert(dest, number);
             self.channel_peer.insert(number, dest);
-            let (wire, id) = self.authed_request(ReqKind::Bind, TYPE_BIND_REQ, |b| {
-                b.channel_number(number).xor_peer_address(dest)
-            });
-            self.pending.push(PendingReq {
-                kind: ReqKind::Bind,
-                trans_id: id,
-                wire: wire.clone(),
-                sent_at: Instant::now(),
-                rto: FIRST_RTO,
-                attempts: 1,
-            });
-            self.outbox.push(wire);
+            self.request(ReqKind::Bind(dest, number));
         }
 
         match self.channel_of.get(&dest) {
-            Some(number) if had_channel => encode_channel_data(*number, payload),
+            Some(number) if had_channel && !self.unbound.contains_key(&dest) => {
+                encode_channel_data(*number, payload)
+            }
             _ => StunBuilder::new(TYPE_SEND_IND)
                 .xor_peer_address(dest)
                 .data(payload)
@@ -847,7 +832,6 @@ impl TurnClient {
     /// refresh / allocate-retry).
     fn authed_request(
         &self,
-        _kind: ReqKind,
         msg_type: u16,
         extra: impl FnOnce(StunBuilder) -> StunBuilder,
     ) -> (Vec<u8>, [u8; 12]) {
@@ -868,18 +852,7 @@ impl TurnClient {
         if self.pending.iter().any(|p| p.kind == ReqKind::Refresh) {
             return;
         }
-        let (wire, id) = self.authed_request(ReqKind::Refresh, TYPE_REFRESH_REQ, |b| {
-            b.lifetime(REQUESTED_LIFETIME_SECS)
-        });
-        self.pending.push(PendingReq {
-            kind: ReqKind::Refresh,
-            trans_id: id,
-            wire: wire.clone(),
-            sent_at: Instant::now(),
-            rto: FIRST_RTO,
-            attempts: 1,
-        });
-        self.outbox.push(wire);
+        self.request(ReqKind::Refresh);
     }
 
     /// Advance retransmission timers and the refresh schedule.
@@ -887,8 +860,12 @@ impl TurnClient {
         let mut allocate_expired = false;
         self.pending.retain(|req| {
             if now.duration_since(req.sent_at) >= req.rto && req.attempts >= MAX_ATTEMPTS {
-                if req.kind == ReqKind::Allocate {
-                    allocate_expired = true;
+                match req.kind {
+                    ReqKind::Allocate => allocate_expired = true,
+                    ReqKind::Permission(peer) | ReqKind::Bind(peer, _) => {
+                        self.unbound.insert(peer, now + REBIND_RETRY);
+                    }
+                    ReqKind::Refresh => {}
                 }
                 return false;
             }
@@ -909,6 +886,29 @@ impl TurnClient {
         }
         if self.state == AllocState::Ready && self.refresh_at.is_some_and(|at| now >= at) {
             self.refresh_now();
+        }
+        if self.state == AllocState::Ready && self.rebind_at.is_some_and(|at| now >= at) {
+            self.rebind_at = Some(now + REBIND_EVERY);
+            let bound: Vec<(SocketAddr, u16)> =
+                self.channel_of.iter().map(|(p, n)| (*p, *n)).collect();
+            for (peer, number) in bound {
+                self.request(ReqKind::Bind(peer, number));
+            }
+        }
+        if self.state == AllocState::Ready {
+            let due: Vec<SocketAddr> = self
+                .unbound
+                .iter()
+                .filter(|(_, at)| now >= **at)
+                .map(|(peer, _)| *peer)
+                .collect();
+            for peer in due {
+                self.unbound.insert(peer, now + REBIND_RETRY);
+                self.request(ReqKind::Permission(peer));
+                if let Some(number) = self.channel_of.get(&peer).copied() {
+                    self.request(ReqKind::Bind(peer, number));
+                }
+            }
         }
     }
 
@@ -1128,6 +1128,29 @@ mod tests {
         }
     }
 
+    /// RFC 5769 §2.3, the sample IPv6 response.
+    #[test]
+    fn xor_address_matches_the_rfc_vector() {
+        let trans_id = [
+            0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
+        ];
+        let addr = "[2001:db8:1234:5678:11:2233:4455:6677]:32853"
+            .parse()
+            .unwrap();
+        let value = [
+            0x00, 0x02, 0xa1, 0x47, 0x01, 0x13, 0xa9, 0xfa, 0xa5, 0xd3, 0xf1, 0x79, 0xbc, 0x25,
+            0xf4, 0xb5, 0xbe, 0xd2, 0xb9, 0xd9,
+        ];
+        assert_eq!(encode_xor_address(addr, &trans_id), value);
+        let msg = response(
+            TYPE_ALLOCATE_OK,
+            trans_id,
+            &[(ATTR_XOR_MAPPED_ADDRESS, value.to_vec())],
+        );
+        let msg = StunMsg::parse(&msg).unwrap();
+        assert_eq!(msg.xor_addr(ATTR_XOR_MAPPED_ADDRESS), Some(addr));
+    }
+
     #[test]
     fn channel_data_roundtrip() {
         let payload = vec![1u8, 2, 3, 4, 5];
@@ -1172,8 +1195,14 @@ mod tests {
             TYPE_ALLOCATE_OK,
             authed.trans_id,
             &[
-                (ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relay)),
-                (ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(mapped)),
+                (
+                    ATTR_XOR_RELAYED_ADDRESS,
+                    encode_xor_address(relay, &authed.trans_id),
+                ),
+                (
+                    ATTR_XOR_MAPPED_ADDRESS,
+                    encode_xor_address(mapped, &authed.trans_id),
+                ),
                 (ATTR_LIFETIME, 600u32.to_be_bytes().to_vec()),
             ],
         );
@@ -1306,8 +1335,14 @@ mod tests {
             TYPE_ALLOCATE_OK,
             retry.trans_id,
             &[
-                (ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relay)),
-                (ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(mapped)),
+                (
+                    ATTR_XOR_RELAYED_ADDRESS,
+                    encode_xor_address(relay, &retry.trans_id),
+                ),
+                (
+                    ATTR_XOR_MAPPED_ADDRESS,
+                    encode_xor_address(mapped, &retry.trans_id),
+                ),
                 (ATTR_LIFETIME, 600u32.to_be_bytes().to_vec()),
             ],
         );
@@ -1359,7 +1394,10 @@ mod tests {
         let later = Instant::now() + Duration::from_secs(400);
         c.tick(later);
         let sends = c.take_sends();
-        assert_eq!(sends.len(), 1, "exactly the Refresh request");
+        assert_eq!(sends.len(), 2, "the Refresh and one renewed bind");
+        let rebind = StunMsg::parse(&sends[1]).unwrap();
+        assert_eq!(rebind.msg_type, TYPE_BIND_REQ);
+        assert_eq!(rebind.xor_addr(ATTR_XOR_PEER_ADDRESS), Some(peer));
         let refresh = StunMsg::parse(&sends[0]).unwrap();
         assert_eq!(refresh.msg_type, TYPE_REFRESH_REQ);
         assert_eq!(refresh.str_attr(ATTR_NONCE), Some("n-1"));
@@ -1390,5 +1428,186 @@ mod tests {
         );
         assert!(c.handle_input(&ok_refresh).is_none());
         assert!(c.ready());
+    }
+
+    const RELAY: &str = "198.51.100.7:49160";
+
+    /// The server's half of a request/response: refuse `request` with `code`
+    /// and a nonce.
+    fn refuse(c: &mut TurnClient, request: &[u8], code: u16, nonce: &str) {
+        let request = StunMsg::parse(request).unwrap();
+        let err = StunBuilder::with_trans_id(request.msg_type | 0x0110, request.trans_id)
+            .error_code(code, "no")
+            .realm("bysyc")
+            .nonce(nonce)
+            .finish(None);
+        assert!(c.handle_input(&err).is_none());
+    }
+
+    /// Take a client that just sent its anonymous probe to a working
+    /// allocation; returns the username it signed with.
+    fn grant(c: &mut TurnClient) -> String {
+        let probe = c.take_sends().pop().unwrap();
+        refuse(c, &probe, 401, "n-1");
+        let authed = c.take_sends().pop().unwrap();
+        let authed = StunMsg::parse(&authed).unwrap();
+        let ok = response(
+            TYPE_ALLOCATE_OK,
+            authed.trans_id,
+            &[
+                (
+                    ATTR_XOR_RELAYED_ADDRESS,
+                    encode_xor_address(RELAY.parse().unwrap(), &authed.trans_id),
+                ),
+                (ATTR_LIFETIME, 600u32.to_be_bytes().to_vec()),
+            ],
+        );
+        assert!(c.handle_input(&ok).is_none());
+        assert!(c.ready());
+        authed.str_attr(ATTR_USERNAME).unwrap().to_string()
+    }
+
+    fn started(username: &str) -> TurnClient {
+        let mut c = TurnClient::new(
+            "127.0.0.1:3478".parse().unwrap(),
+            username.into(),
+            "pw".into(),
+        );
+        c.outbox = c.start();
+        c
+    }
+
+    #[test]
+    fn a_server_that_keeps_asking_for_credentials_ends_the_attempt() {
+        let mut c = started("bysyc");
+        for round in 0..=u32::from(MAX_CHALLENGES) {
+            assert_eq!(c.state, AllocState::Allocating);
+            let request = c.take_sends().pop().expect("another try");
+            refuse(&mut c, &request, 401, &format!("n-{round}"));
+        }
+        assert!(c.failed());
+        assert!(c.take_sends().is_empty());
+
+        // Credentials fetched later give it another chance.
+        c.update_credentials("2000:7".into(), "pw2".into());
+        assert_eq!(grant(&mut c), "2000:7");
+    }
+
+    /// Fresh credentials do not disturb a working allocation; once that is
+    /// refused, a new one is made with them.
+    #[test]
+    fn a_refused_refresh_reallocates_with_the_latest_credentials() {
+        let mut c = started("1000:7");
+        assert_eq!(grant(&mut c), "1000:7");
+        let peer: SocketAddr = "10.9.8.7:50000".parse().unwrap();
+        c.wrap_outgoing(peer, b"x");
+        c.pending.clear();
+        c.take_sends();
+        c.update_credentials("2000:7".into(), "pw2".into());
+        assert!(c.ready());
+        assert!(c.take_sends().is_empty());
+
+        for code in [437, 441] {
+            c.refresh_now();
+            let refresh = c.take_sends().pop().unwrap();
+            refuse(&mut c, &refresh, code, "n-2");
+            assert!(!c.ready());
+            assert_eq!(c.relay_addr(), None, "the old relay address is gone");
+            assert_eq!(grant(&mut c), "2000:7");
+            // Its channels are gone too, so they are set up again.
+            let first = c.wrap_outgoing(peer, b"x");
+            assert_eq!(StunMsg::parse(&first).unwrap().msg_type, TYPE_SEND_IND);
+            assert_eq!(c.take_sends().len(), 2, "permission and bind");
+            c.pending.clear();
+        }
+    }
+
+    #[test]
+    fn expiry_is_read_from_short_lived_usernames_only() {
+        assert_eq!(
+            credentials_expiry("1893456000:42"),
+            Some(Duration::from_secs(1_893_456_000))
+        );
+        assert_eq!(credentials_expiry("bysyc"), None);
+        assert_eq!(credentials_expiry("bysyc:42"), None);
+    }
+
+    /// Message types of everything queued for the server.
+    fn sent_types(c: &mut TurnClient) -> Vec<(u16, [u8; 12])> {
+        c.take_sends()
+            .iter()
+            .map(|b| StunMsg::parse(b).unwrap())
+            .map(|m| (m.msg_type, m.trans_id))
+            .collect()
+    }
+
+    /// Over a long call every bind goes out again before the 5 minutes a
+    /// permission lasts are over (a bind renews both).
+    #[test]
+    fn binds_are_renewed_before_the_permission_expires() {
+        let mut c = started("bysyc");
+        grant(&mut c);
+        let peers: [SocketAddr; 2] = [
+            "10.9.8.7:50000".parse().unwrap(),
+            "10.9.8.6:50000".parse().unwrap(),
+        ];
+        for peer in peers {
+            c.wrap_outgoing(peer, b"x");
+        }
+        let t0 = Instant::now();
+        let mut last_bind = 0;
+        for sec in 0..30 * 60 {
+            c.tick(t0 + Duration::from_secs(sec));
+            let mut binds = 0;
+            for (kind, id) in sent_types(&mut c) {
+                match kind {
+                    TYPE_BIND_REQ => binds += 1,
+                    TYPE_PERMISSION_REQ | TYPE_REFRESH_REQ => {}
+                    other => panic!("unexpected request {other:#06x}"),
+                }
+                c.handle_input(&response(kind | 0x0100, id, &[]));
+            }
+            if binds > 0 {
+                assert_eq!(binds, peers.len());
+                last_bind = sec;
+            }
+            assert!(sec - last_bind < 5 * 60, "permission lapsed at {sec} s");
+        }
+        assert!(c.ready());
+        assert!(is_channel_data(&c.wrap_outgoing(peers[0], b"x")));
+    }
+
+    #[test]
+    fn a_failed_bind_is_bypassed_and_retried() {
+        let mut c = started("bysyc");
+        grant(&mut c);
+        let peer: SocketAddr = "10.9.8.7:50000".parse().unwrap();
+        c.wrap_outgoing(peer, b"x");
+        let bind = c.take_sends().pop().unwrap();
+        refuse(&mut c, &bind, 508, "n-1");
+        c.pending.clear(); // the permission is of no interest here
+
+        // Still reachable, just without the channel.
+        let wire = c.wrap_outgoing(peer, b"x");
+        assert_eq!(StunMsg::parse(&wire).unwrap().msg_type, TYPE_SEND_IND);
+        assert!(c.take_sends().is_empty(), "no request per datagram");
+
+        let mut now = Instant::now() + REBIND_RETRY;
+        c.tick(now);
+        let retried = sent_types(&mut c);
+        assert_eq!(
+            retried.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            [TYPE_PERMISSION_REQ, TYPE_BIND_REQ]
+        );
+        // No answer at all this time: given up on, then tried once more.
+        while !c.pending.is_empty() {
+            now += Duration::from_secs(1);
+            c.tick(now);
+        }
+        c.take_sends();
+        c.tick(now + REBIND_RETRY);
+        let (_, id) = sent_types(&mut c).pop().unwrap();
+        c.handle_input(&response(TYPE_BIND_OK, id, &[]));
+        assert!(is_channel_data(&c.wrap_outgoing(peer, b"x")));
     }
 }

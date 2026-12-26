@@ -41,10 +41,15 @@
 //!    whose worker lost its Redis connection, is closed, and the client
 //!    reconnects to a fresh `Ready` and backfills history over REST.
 //!
-//!    A client that just joined a Guild or opened a DM should send a
-//!    `Heartbeat` to start receiving the new channel's events: it recomputes
-//!    the topic set. Losing access needs no client action, see
-//!    [`Control::ChannelsRevoked`].
+//!    Gaining or losing channels while connected needs no client action.
+//!    On [`Control::ChannelsGranted`] the forwarder subscribes to the new
+//!    channels and catches up on what was sent there in the meantime
+//!    ([`CatchUp`]); on [`Control::ChannelsRevoked`] it stops forwarding at
+//!    once. A `Heartbeat` recomputes the topic set, in case a grant got lost.
+//!
+//!    Voice state is not part of `Ready`: a `VoiceState` for every occupied
+//!    voice channel follows it, and one for every voice channel gained later.
+//!    They go through Redis (`voice::send_snapshots`), in order with changes.
 //! 5. **Liveness**: the server pings every [`Timing::tick`] and closes a
 //!    connection it has not heard from (any frame counts, pongs included) for
 //!    [`Timing::idle_timeout`]. The same tick refreshes presence and re-checks
@@ -52,7 +57,8 @@
 //! 6. **Disconnect** (every exit path): give up presence if this connection
 //!    still holds it (then fan out `Presence{online:false}`), leave the Calls
 //!    this connection joined, publish their `VoiceState`. The REST session
-//!    survives.
+//!    survives. A stopping server does this for all connections
+//!    ([`close_all`]).
 //!
 //! # One live connection per account
 //!
@@ -91,7 +97,7 @@
 //! - `voice_participants(channel_id, account_id)`
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -106,7 +112,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use redis::aio::ConnectionManager;
 use sqlx::{PgPool, Row};
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use bysyc_common::PROTOCOL_VERSION;
@@ -144,6 +150,9 @@ const MAX_CLIENT_FRAME: usize = 128 * 1024;
 const HARD_FRAME_LIMIT: usize = 512 * 1024;
 /// Most mailbox ids in one `AckMailbox`.
 const MAX_ACK_IDS: usize = 1024;
+/// Most messages a connection catches up on when it gains channels. Usually
+/// it is a handful of milliseconds' worth; past this, it starts over.
+const MAX_CATCH_UP: usize = 500;
 /// Client frames read back to back before pacing sets in: enough for the
 /// signaling burst of joining a full Call.
 const FRAME_BURST: u32 = 100;
@@ -233,13 +242,23 @@ enum BusEvent {
     Push {
         topic: Arc<str>,
         frame: WsMessage,
-        /// The item's id when this is a `MailboxAppend` (see [`Mailbox`]).
-        mailbox_item: Option<i64>,
+        kind: PushKind,
     },
     /// An instruction to the connections holding this `ctl:` topic.
     Control { topic: Arc<str>, control: Control },
     /// The worker's Redis connection broke: anything may have been missed.
     Gap,
+}
+
+/// What the forwarder needs to know about the event inside a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PushKind {
+    /// A `MailboxAppend` of this item (see [`Mailbox`]).
+    MailboxItem(i64),
+    /// A `Message` with this id (see [`CatchUp`]).
+    Message(i64),
+    VoiceState,
+    Other,
 }
 
 /// Interpret one Redis pub/sub payload. Returns `None` (and logs) for one
@@ -254,9 +273,11 @@ fn bus_event(topic: &str, payload: &str) -> Option<BusEvent> {
     } else {
         serde_json::from_str::<WsServerMsg>(payload).map(|msg| BusEvent::Push {
             topic: topic.into(),
-            mailbox_item: match &msg.body {
-                WsServerBody::MailboxAppend(item) => Some(item.id),
-                _ => None,
+            kind: match &msg.body {
+                WsServerBody::MailboxAppend(item) => PushKind::MailboxItem(item.id),
+                WsServerBody::Message(message) => PushKind::Message(message.id),
+                WsServerBody::VoiceState { .. } => PushKind::VoiceState,
+                _ => PushKind::Other,
             },
             frame: frame_msg(msg),
         })
@@ -571,12 +592,8 @@ struct Conn {
     /// Id of the session it was opened with.
     session: String,
     mailbox: Mutex<Mailbox>,
-    /// Asks the connection loop to recompute the topic set.
+    /// Asks the forwarder to recompute the topic set.
     resync: Notify,
-    /// How many [`Control::ChannelsRevoked`] this connection has applied. A
-    /// topic set computed before the latest one may still name the revoked
-    /// channels and is discarded.
-    revocations: AtomicU64,
 }
 
 /// Mailbox delivery on this connection. The `mailbox` table is the source of
@@ -591,11 +608,22 @@ struct Mailbox {
     backlog: bool,
 }
 
-/// A topic set for the forwarder, with the [`Conn::revocations`] it is based
-/// on.
-struct TopicSet {
+/// Channels a connection has just gained. The grant reaches it after the fact,
+/// so what was sent there before its subscription was in place comes from the
+/// database, and live events of these channels wait their turn behind that.
+///
+/// All of it is held until the connection has received its own
+/// [`Control::CaughtUp`], published after the database was read. Everything
+/// published before those messages were stored has arrived by then, in
+/// particular the session keys that open them, which travel on `acct:{me}`.
+struct CatchUp {
+    ticket: u64,
+    channels: Vec<i64>,
     topics: HashSet<Arc<str>>,
-    revocations: u64,
+    /// Messages from the database: topic, id and frame.
+    stored: Vec<(Arc<str>, i64, WsMessage)>,
+    /// Live events held back.
+    live: Vec<Arc<BusEvent>>,
 }
 
 impl Conn {
@@ -606,7 +634,6 @@ impl Conn {
             session,
             mailbox: Mutex::default(),
             resync: Notify::new(),
-            revocations: AtomicU64::new(0),
         }
     }
 
@@ -640,6 +667,8 @@ enum End {
     Behind,
     /// The connection could not be set up.
     Failed,
+    /// The server is stopping.
+    Stopping,
 }
 
 impl End {
@@ -651,6 +680,7 @@ impl End {
             End::Replaced => (1000, "replaced by a newer connection"),
             End::Behind => (1013, "events missed, reconnect"),
             End::Failed => (1011, "could not open the gateway connection"),
+            End::Stopping => (1012, "server restarting"),
         };
         CloseFrame {
             code,
@@ -659,7 +689,36 @@ impl End {
     }
 }
 
+/// Set once the server is stopping.
+static STOPPING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
+/// Number of gateway connections in this process, cleanup included.
+static OPEN: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// Counted in [`OPEN`] while it exists.
+struct OpenConnection;
+
+impl OpenConnection {
+    fn new() -> Self {
+        OPEN.send_modify(|n| *n += 1);
+        Self
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        OPEN.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Close every gateway connection of this process, and any that still comes
+/// in, for good. Returns once all of them are cleaned up.
+pub async fn close_all() {
+    STOPPING.send_replace(true);
+    let _ = OPEN.subscribe().wait_for(|open| *open == 0).await;
+}
+
 async fn run_connection(state: &AppState, socket: WebSocket, conn: Conn) {
+    let _open = OpenConnection::new();
     let conn = Arc::new(conn);
     let me = conn.me;
     let (sink, mut stream) = socket.split();
@@ -708,10 +767,9 @@ async fn serve(
             return End::Failed;
         }
     };
-    let (topics, topics_rx) = mpsc::channel(4);
     let mut forwarder = tokio::spawn(forward_events(
+        state.clone(),
         subscription,
-        topics_rx,
         Arc::clone(conn),
         out.clone(),
     ));
@@ -721,6 +779,9 @@ async fn serve(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_heard = Instant::now();
     let mut pace = Pace::new(Instant::now());
+    let mut stopping = std::pin::pin!(async {
+        let _ = STOPPING.subscribe().wait_for(|stopping| *stopping).await;
+    });
     let end = loop {
         let next_frame = async {
             tokio::time::sleep_until(pace.next_frame_at()).await;
@@ -730,7 +791,7 @@ async fn serve(
             ended = &mut forwarder => break ended.unwrap_or(End::Behind),
             _ = out.closed() => break End::ClientGone,
             _ = tokio::time::sleep_until(last_heard + idle_timeout) => break End::Idle,
-            _ = conn.resync.notified() => resync(state, conn, &topics).await,
+            _ = &mut stopping => break End::Stopping,
             _ = ticker.tick() => {
                 // A full queue has frames to probe the client with already.
                 let _ = out.try_send(WsMessage::Ping(Bytes::new()));
@@ -747,7 +808,7 @@ async fn serve(
                 pace.frame_read(now);
                 match frame {
                     Some(Ok(WsMessage::Binary(data))) => {
-                        if !handle_frame(state, conn, &topics, out, &data).await {
+                        if !handle_frame(state, conn, out, &data).await {
                             break End::Replaced;
                         }
                     }
@@ -827,6 +888,7 @@ async fn open(
             },
         }))
         .await;
+    crate::voice::send_snapshots(state, me, None).await?;
     Ok(subscription)
 }
 
@@ -834,25 +896,29 @@ async fn open(
 /// writer task: filters the ring down to this connection's topics, forwards
 /// client events verbatim and acts on [`Control`] messages.
 async fn forward_events(
+    state: AppState,
     mut subscription: Subscription,
-    mut topics_rx: mpsc::Receiver<TopicSet>,
     conn: Arc<Conn>,
     out: mpsc::Sender<WsMessage>,
 ) -> End {
     // Set once our own `Connected` comes by. One seen before that is from a
     // connection we replaced, one after it from the connection replacing us.
     let mut announced = false;
+    let mut catch_ups: Vec<CatchUp> = Vec::new();
+    let mut tickets = 0..;
+    // A step that fails leaves events missing: start over.
+    let behind = |e: ApiError| {
+        tracing::warn!(conn.me, "gateway connection fell behind: {}", e.message);
+        End::Behind
+    };
     loop {
         let event = tokio::select! {
-            set = topics_rx.recv() => match set {
-                Some(set) => {
-                    if set.revocations == conn.revocations.load(Ordering::SeqCst) {
-                        subscription.set(set.topics);
-                    }
-                    continue;
+            _ = conn.resync.notified() => {
+                if let Err(e) = resync(&state, &conn, &mut subscription).await {
+                    return behind(e);
                 }
-                None => return End::ClientGone,
-            },
+                continue;
+            }
             event = subscription.events.recv() => event,
         };
         let Ok(event) = event else {
@@ -862,12 +928,15 @@ async fn forward_events(
             BusEvent::Gap => return End::Behind,
             BusEvent::Push { topic, .. } | BusEvent::Control { topic, .. }
                 if !subscription.topics.contains(topic) => {}
-            BusEvent::Push {
-                frame,
-                mailbox_item,
-                ..
-            } => {
-                let wanted = mailbox_item.is_none_or(|id| conn.takes_mailbox_push(id));
+            BusEvent::Push { topic, frame, kind } => {
+                if let Some(catch_up) = catch_ups.iter_mut().find(|c| c.topics.contains(topic)) {
+                    catch_up.live.push(Arc::clone(&event));
+                    continue;
+                }
+                let wanted = match kind {
+                    PushKind::MailboxItem(id) => conn.takes_mailbox_push(*id),
+                    _ => true,
+                };
                 if wanted && out.send(frame.clone()).await.is_err() {
                     return End::ClientGone;
                 }
@@ -883,14 +952,108 @@ async fn forward_events(
                 Control::ChannelsRevoked { channels } => {
                     let mut topics = subscription.topics.clone();
                     for channel in channels {
-                        topics.remove(format!("chan:{channel}").as_str());
+                        topics.remove(&channel_topic(*channel));
                     }
-                    conn.revocations.fetch_add(1, Ordering::SeqCst);
                     subscription.set(topics);
-                    conn.resync.notify_one();
+                }
+                Control::ChannelsGranted { channels, since } => {
+                    let ticket = tickets.next().unwrap_or_default();
+                    match CatchUp::start(&state, &conn, &mut subscription, ticket, channels, *since)
+                        .await
+                    {
+                        Ok(catch_up) => catch_ups.push(catch_up),
+                        Err(e) => return behind(e),
+                    }
+                }
+                Control::CaughtUp { conn: id, ticket } => {
+                    let done = catch_ups
+                        .iter()
+                        .position(|c| *id == conn.id && c.ticket == *ticket);
+                    let Some(done) = done else { continue };
+                    let catch_up = catch_ups.remove(done);
+                    let channels = catch_up.channels.clone();
+                    for frame in catch_up.finish(&subscription.topics) {
+                        if out.send(frame).await.is_err() {
+                            return End::ClientGone;
+                        }
+                    }
+                    let snapshots = crate::voice::send_snapshots(&state, conn.me, Some(&channels));
+                    if let Err(e) = snapshots.await {
+                        return behind(e);
+                    }
                 }
             },
         }
+    }
+}
+
+impl CatchUp {
+    /// Subscribe to `channels`, as far as the account can still read them, and
+    /// collect the messages stored there after id `since`.
+    async fn start(
+        state: &AppState,
+        conn: &Conn,
+        subscription: &mut Subscription,
+        ticket: u64,
+        channels: &[i64],
+        since: i64,
+    ) -> Result<Self, ApiError> {
+        let readable = my_channels(&state.pg, conn.me).await?;
+        subscription.set(topic_names(conn.me, &readable));
+        subscription.confirmed().await?;
+        let channels: Vec<i64> = channels
+            .iter()
+            .copied()
+            .filter(|c| readable.contains(c))
+            .collect();
+        let messages =
+            crate::messages::posted_since(&state.pg, &channels, since, MAX_CATCH_UP + 1).await?;
+        if messages.len() > MAX_CATCH_UP {
+            return Err(ApiError::internal("too many messages to catch up on"));
+        }
+        let caught_up = Control::CaughtUp {
+            conn: conn.id.clone(),
+            ticket,
+        };
+        crate::events::FanOut::new()
+            .control(conn.me, &caught_up)
+            .flush(&state.redis_events)
+            .await?;
+        Ok(Self {
+            ticket,
+            topics: channels.iter().map(|c| channel_topic(*c)).collect(),
+            channels,
+            stored: messages
+                .into_iter()
+                .map(|message| {
+                    let (topic, id) = (channel_topic(message.channel_id), message.id);
+                    let body = WsServerBody::Message(message);
+                    (topic, id, frame_msg(WsServerMsg { body }))
+                })
+                .collect(),
+            live: Vec::new(),
+        })
+    }
+
+    /// The frames to forward now, each message once, leaving out channels no
+    /// longer among `topics`. Voice state is left to the snapshots that follow
+    /// a catch-up: one from before could overwrite a newer one sent directly.
+    fn finish(self, topics: &HashSet<Arc<str>>) -> Vec<WsMessage> {
+        let stored: HashSet<i64> = self.stored.iter().map(|(_, id, _)| *id).collect();
+        let live = self.live.iter().filter_map(|event| match &**event {
+            BusEvent::Push { topic, frame, kind } if topics.contains(topic) => match kind {
+                PushKind::Message(id) if stored.contains(id) => None,
+                PushKind::VoiceState => None,
+                _ => Some(frame.clone()),
+            },
+            _ => None,
+        });
+        self.stored
+            .iter()
+            .filter(|(topic, ..)| topics.contains(topic))
+            .map(|(.., frame)| frame.clone())
+            .chain(live)
+            .collect()
     }
 }
 
@@ -958,7 +1121,6 @@ impl Pace {
 async fn handle_frame(
     state: &AppState,
     conn: &Conn,
-    topics: &mpsc::Sender<TopicSet>,
     out: &mpsc::Sender<WsMessage>,
     data: &[u8],
 ) -> bool {
@@ -987,14 +1149,13 @@ async fn handle_frame(
 
     match msg.body {
         WsClientBody::Heartbeat => {
-            // Refresh liveness and re-sync the subscription set: this is
-            // the documented sync point after joining a guild / opening a
-            // DM (see module docs). It also moves a mailbox backlog along
-            // for a client that has nothing to acknowledge.
+            // Refresh liveness and re-sync the subscription set (see module
+            // docs). It also moves a mailbox backlog along for a client that
+            // has nothing to acknowledge.
             if !still_live(state, conn).await {
                 return false;
             }
-            resync(state, conn, topics).await;
+            conn.resync.notify_one();
             deliver_backlog(state, conn, out).await;
         }
         WsClientBody::Typing { channel_id } => {
@@ -1057,19 +1218,15 @@ async fn handle_frame(
         }
         WsClientBody::VoiceJoin { channel_id } => {
             match crate::voice::join(state, channel_id, me, &conn.id).await {
-                Ok(participants) => {
-                    // Direct reply so the joiner learns the participants
-                    // even if its subscription has not caught up with a
-                    // freshly joined guild yet.
-                    let _ = out
-                        .send(frame_msg(WsServerMsg {
-                            body: WsServerBody::VoiceState {
-                                channel_id,
-                                participants,
-                            },
-                        }))
-                        .await;
-                    resync(state, conn, topics).await;
+                Ok(_) => {
+                    // The joiner learns the participants even if its
+                    // subscription has not caught up with a freshly joined
+                    // guild yet.
+                    let joined = [channel_id];
+                    let sent = crate::voice::send_snapshots(state, me, Some(&joined)).await;
+                    if let Err(e) = sent {
+                        tracing::warn!(me, channel_id, "voice snapshot failed: {}", e.message);
+                    }
                 }
                 Err(e) => send_error(out, Some(msg.id), e.code, e.message),
             }
@@ -1175,28 +1332,41 @@ async fn my_channels(pg: &PgPool, me: i64) -> sqlx::Result<HashSet<i64>> {
 fn topic_names(me: i64, channels: &HashSet<i64>) -> HashSet<Arc<str>> {
     [format!("acct:{me}"), format!("ctl:{me}")]
         .into_iter()
-        .chain(channels.iter().map(|c| format!("chan:{c}")))
         .map(Arc::from)
+        .chain(channels.iter().map(|c| channel_topic(*c)))
         .collect()
 }
 
-/// Recompute the topic set from the database and hand it to the forwarder
-/// task. On failure the current set stays until the next resync.
-async fn resync(state: &AppState, conn: &Conn, topics: &mpsc::Sender<TopicSet>) {
-    let revocations = conn.revocations.load(Ordering::SeqCst);
-    match my_channels(&state.pg, conn.me).await {
-        Ok(channels) => {
-            // A send error means the forwarder is gone, i.e. the connection
-            // is already ending.
-            let _ = topics
-                .send(TopicSet {
-                    topics: topic_names(conn.me, &channels),
-                    revocations,
-                })
-                .await;
+fn channel_topic(channel_id: i64) -> Arc<str> {
+    format!("chan:{channel_id}").into()
+}
+
+/// Recompute the topic set from the database. A channel it brings in was
+/// granted without the grant having arrived (yet), so its voice state is new to
+/// the client too. A database failure keeps the current set until next time.
+async fn resync(
+    state: &AppState,
+    conn: &Conn,
+    subscription: &mut Subscription,
+) -> Result<(), ApiError> {
+    let channels = match my_channels(&state.pg, conn.me).await {
+        Ok(channels) => channels,
+        Err(e) => {
+            tracing::warn!(conn.me, "subscription resync failed: {e:#}");
+            return Ok(());
         }
-        Err(e) => tracing::warn!(conn.me, "subscription resync failed: {e:#}"),
+    };
+    let gained: Vec<i64> = channels
+        .iter()
+        .copied()
+        .filter(|c| !subscription.topics.contains(&channel_topic(*c)))
+        .collect();
+    subscription.set(topic_names(conn.me, &channels));
+    if gained.is_empty() {
+        return Ok(());
     }
+    subscription.confirmed().await?;
+    crate::voice::send_snapshots(state, conn.me, Some(&gained)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,7 +1761,7 @@ mod tests {
         let Some(BusEvent::Push {
             topic,
             frame: WsMessage::Binary(data),
-            mailbox_item: None,
+            kind: PushKind::Other,
         }) = bus_event("acct:1", payload)
         else {
             panic!("expected a binary push");

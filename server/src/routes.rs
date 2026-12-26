@@ -37,6 +37,9 @@ pub fn router_with(state: AppState, auth_limits: AuthLimits) -> axum::Router {
         .merge(crate::mailbox::router())
         .merge(crate::voice::router())
         .merge(crate::ws::router())
+        .layer(axum::middleware::from_fn(
+            crate::background::run_to_completion,
+        ))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .with_state(state)

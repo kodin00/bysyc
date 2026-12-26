@@ -22,6 +22,7 @@
 //!   caps, `TYPING_TTL_SECS`, `MAILBOX_STALE_MS`).
 //! - [`worker`]: the deferred crypto queue — [`worker::CryptoJob`] plus the
 //!   one-worker lifecycle that drains it.
+//! - [`trust`]: which Identity Key each account is pinned to (ADR 0009).
 //! - [`apply`]: [`apply::apply_server_msg`] (the WS receive entry point) and
 //!   the file-envelope helpers shared between it and the worker.
 
@@ -31,7 +32,7 @@ use std::time::Instant;
 
 use bysyc_common::protocol::{
     AccountBrief, AccountInfo, CallSignalKind, ChannelKind, DmChannel, FriendList, GuildInfo,
-    MailboxItem, MessageDto,
+    MessageDto,
 };
 
 use crate::crypto::{Engine, Envelope};
@@ -39,16 +40,18 @@ use crate::net::NetHandle;
 use crate::store::Store;
 
 mod apply;
+pub mod trust;
 mod worker;
+mod world;
 
-// `backfill_plaintexts` (below, on MainState) hands off to the file-envelope
-// helpers that live in `apply`; bring them in by the short names the rest of
-// this module used to call them by.
-use apply::{load_file_envelopes, retry_undecrypted};
+use trust::Trust;
+use worker::CryptoJob;
 
 // Re-export the public items that moved into the submodules so every
 // `crate::state::*` / `state::*` call site continues to resolve unchanged.
 pub use apply::{apply_server_msg, file_row_text, human_size, is_image_name};
+pub use worker::stage_backfill;
+pub use world::World;
 
 /// Current Unix time in whole milliseconds.
 pub fn now_ms() -> i64 {
@@ -74,11 +77,9 @@ pub const MAILBOX_STALE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Caps for the producer→consumer queues the WS path pushes and other
 /// subsystems drain per frame or per socket tick
-/// ([`MainState::pending_signals`], [`MainState::pending_newcomers`],
-/// [`MainState::outbox_acks`]): a flooding server must not grow client
+/// ([`MainState::pending_signals`], [`MainState::outbox_acks`]): a flooding server must not grow client
 /// memory without bound. Pushes past a cap drop the OLDEST entry.
 pub(super) const MAX_PENDING_SIGNALS: usize = 128;
-pub(super) const MAX_PENDING_NEWCOMERS: usize = 128;
 pub(super) const MAX_OUTBOX_ACKS: usize = 1024;
 
 /// Push `item` onto `v`, evicting the oldest entry once `cap` is reached
@@ -155,6 +156,30 @@ pub struct UploadStatus {
     pub phase: UploadPhase,
 }
 
+/// One relayed call signal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IncomingSignal {
+    pub from: i64,
+    pub call_id: i64,
+    pub kind: CallSignalKind,
+    /// Came end-to-end encrypted from `from` (ADR 0009). `false` only for a
+    /// hangup the Instance sent.
+    pub sealed: bool,
+}
+
+/// Who may be given the session key of a channel, see
+/// [`MainState::recipients`]. Never includes ourselves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recipients {
+    pub is_dm: bool,
+    /// `(account id, pinned Identity Key)`.
+    pub trusted: Vec<(i64, String)>,
+    /// Members whose Identity Key we have never seen.
+    pub unknown: Vec<i64>,
+    /// Members presenting an Identity Key the user has not accepted.
+    pub blocked: Vec<i64>,
+}
+
 // ---------------------------------------------------------------------------
 // World
 // ---------------------------------------------------------------------------
@@ -187,10 +212,8 @@ pub struct MainState {
     pub unread: HashSet<i64>,
     /// Voice channels → current participants (complete snapshots, replaced).
     pub voice: HashMap<i64, Vec<AccountBrief>>,
-    /// Relayed call signaling C5 drains; tuple is (from, call_id, kind).
-    pub pending_signals: Vec<(i64, i64, CallSignalKind)>,
-    /// Undelivered directed control items for C2 (crypto) to decrypt + ack.
-    pub mailbox: Vec<MailboxItem>,
+    /// Relayed call signaling C5 drains, already unsealed.
+    pub pending_signals: Vec<IncomingSignal>,
     /// Channels whose history was already fetched from the Instance.
     pub loaded: HashSet<i64>,
     /// Per channel: whether older server history exists past what we hold.
@@ -203,23 +226,30 @@ pub struct MainState {
     /// The crypto engine; `None` only if bootstrap failed (chat then refuses
     /// to send rather than going out in the clear).
     pub engine: Option<Arc<Engine>>,
-    /// account id → base64 identity key, learned from every AccountBrief the
-    /// server sends and from OTK-claim responses. Feeds Olm sender
-    /// authentication (this is the trust-on-first-use set, v1).
-    pub identities: HashMap<i64, String>,
-    /// guild id → known member ids (owner + self + MemberJoined discoveries;
-    /// the server does not push full rosters). Drives the share roster.
+    /// Pinned Identity Keys (ADR 0009), fed with every key the server
+    /// presents. The only source of keys to encrypt to.
+    pub trust: Trust,
+    /// The Instance publishes another Identity Key for us than the engine
+    /// holds (see [`crate::sharing::check_own_identity`]).
+    pub own_key_mismatch: bool,
+    /// guild id → member ids, from [`GuildInfo::members`] and the
+    /// MemberJoined/MemberLeft events since. Drives who gets session keys.
     pub guild_members: HashMap<i64, HashSet<i64>>,
-    /// Channels we hold an outbound Megolm session for (persisted; drives
-    /// newcomer sharing and bootstrap detection after a restart).
-    pub outbound: HashSet<i64>,
-    /// channel → session id of the outbound session as of the last send; a
-    /// change means rotation, which re-triggers the share loop.
-    pub outbound_sid: HashMap<i64, String>,
-    /// (guild, member) pairs waiting for a share-to-newcomer task (drained by
-    /// [`crate::net::drain_followups`]).
-    pub pending_newcomers: Vec<(i64, i64)>,
-    /// Mailbox ids to ack on the next drain (set by [`MainState::process_mailbox`]).
+    /// Session keys may have to be shared or retired: restarts the share
+    /// loop on the next [`crate::net::drain_followups`].
+    pub recipients_changed: bool,
+    /// A `Ready` was applied since the last [`crate::net::drain_followups`].
+    pub just_connected: bool,
+    /// Bookkeeping of [`crate::sharing`]: the running share loop, whether it
+    /// still has work, whether more came up since it looked, and one lock per
+    /// channel.
+    pub share_epoch: u64,
+    pub share_retrying: bool,
+    pub share_more: bool,
+    pub share_locks: HashMap<i64, Arc<tokio::sync::Mutex<()>>>,
+    /// Accounts whose keys are not claimed again for now.
+    pub claim_waits: HashMap<i64, crate::sharing::ClaimWait>,
+    /// Mailbox ids to ack on the next drain (they are in our store).
     pub outbox_acks: Vec<i64>,
     /// Latest guild invite code to show/copy: (guild name, code). Transient
     /// UI state that outlives the REST task, like [`MainState::notice`].
@@ -230,9 +260,9 @@ pub struct MainState {
     /// so this map is what lets the UI fetch, decrypt and render files
     /// (see [`crate::views::attachments`]). Not persisted itself, but every
     /// producer also stores the envelope JSON in the local store, and
-    /// [`MainState::backfill_plaintexts`] rebuilds this map from it — so
-    /// rows keep their chip and preview after a restart instead of falling
-    /// back to the stored "[file: …]" plaintext.
+    /// [`stage_backfill`] rebuilds this map from it — so rows keep their
+    /// chip and preview after a restart instead of falling back to the
+    /// stored "[file: …]" plaintext.
     pub file_meta: HashMap<i64, Envelope>,
     /// Live attachment uploads for the composer strip.
     pub uploads: Vec<UploadStatus>,
@@ -249,6 +279,8 @@ pub struct MainState {
     pub audio_output: Option<String>,
     /// Last admin-minted registration invite code (shown + copied in Settings).
     pub reg_invite: Option<String>,
+    /// Which channels are caught up on the current connection.
+    pub history: crate::history::Caught,
 }
 
 impl MainState {
@@ -260,14 +292,9 @@ impl MainState {
         outgoing_requests: Vec<AccountBrief>,
         guilds: Vec<GuildInfo>,
         dms: Vec<DmChannel>,
-        mailbox: Vec<MailboxItem>,
-        boot: Option<EngineBoot>,
+        engine: Option<Arc<Engine>>,
     ) -> Self {
         let online = friends.iter().filter(|f| f.online).map(|f| f.id).collect();
-        let (engine, outbound) = match boot {
-            Some(b) => (Some(b.engine), b.outbound),
-            None => (None, HashSet::new()),
-        };
         MainState {
             account,
             friends,
@@ -284,17 +311,21 @@ impl MainState {
             unread: HashSet::new(),
             voice: HashMap::new(),
             pending_signals: Vec::new(),
-            mailbox,
             loaded: HashSet::new(),
             has_more: HashMap::new(),
             notice: None,
             connection: ConnStatus::Online,
             engine,
-            identities: HashMap::new(),
+            trust: Trust::default(),
+            own_key_mismatch: false,
             guild_members: HashMap::new(),
-            outbound,
-            outbound_sid: HashMap::new(),
-            pending_newcomers: Vec::new(),
+            recipients_changed: false,
+            just_connected: false,
+            share_epoch: 0,
+            share_retrying: false,
+            share_more: false,
+            share_locks: HashMap::new(),
+            claim_waits: HashMap::new(),
             outbox_acks: Vec::new(),
             invite: None,
             file_meta: HashMap::new(),
@@ -304,6 +335,7 @@ impl MainState {
             audio_input: None,
             audio_output: None,
             reg_invite: None,
+            history: Default::default(),
         }
     }
 
@@ -364,6 +396,7 @@ impl MainState {
             .chain(self.dms.iter().map(|d| &d.peer))
             .chain(self.incoming_requests.iter())
             .chain(self.outgoing_requests.iter())
+            .chain(self.guilds.iter().flat_map(|g| &g.members))
             .find(|a| a.id == id)
             .map(|a| a.username.clone())
             .unwrap_or_else(|| format!("#{id}"))
@@ -427,6 +460,17 @@ impl MainState {
         sort_messages(v);
     }
 
+    /// Drop cached messages older than `floor`: something is missing right
+    /// below it, and rows from before the gap would read as contiguous.
+    pub fn forget_below(&mut self, channel_id: i64, floor: i64) {
+        if let Some(v) = self.messages.get_mut(&channel_id) {
+            v.retain(|m| m.id < 0 || m.id >= floor);
+        }
+        if let Some(ids) = self.known_ids.get_mut(&channel_id) {
+            ids.retain(|&id| id >= floor);
+        }
+    }
+
     /// Replace the friend graph from a fresh `GET /friends`.
     pub fn resync_friends(&mut self, fl: FriendList) {
         self.online = fl
@@ -443,7 +487,17 @@ impl MainState {
     /// Replace the guild list from a fresh `GET /guilds`.
     pub fn resync_guilds(&mut self, guilds: Vec<GuildInfo>) {
         self.guilds = guilds;
+        self.seed_world();
         self.validate_selection();
+    }
+
+    /// Add a guild we joined or created, or replace what we knew about it.
+    pub fn upsert_guild(&mut self, guild: GuildInfo) {
+        self.seed_roster(&guild);
+        match self.guilds.iter_mut().find(|g| g.id == guild.id) {
+            Some(existing) => *existing = guild,
+            None => self.guilds.push(guild),
+        }
     }
 
     /// Drop the selection if it no longer points at something we can see.
@@ -469,57 +523,106 @@ impl MainState {
 
     // -- E2EE helpers (C3) ------------------------------------------------------
 
+    /// The server says `account` has this Identity Key: pin or compare it.
+    /// Our own is not a matter of trust (see [`MainState::own_key_mismatch`]).
+    pub(super) fn learn_identity(&mut self, account_id: i64, identity_key: &str) {
+        if account_id != self.account.id {
+            self.trust.observe(account_id, identity_key);
+        }
+    }
+
     /// Seed derived crypto world state after (re)connect: identity keys from
-    /// every AccountBrief the server handed us, and guild rosters seeded
-    /// with owner + self. MemberJoined events widen the rosters over time,
-    /// so seeding merges rather than replaces.
+    /// every AccountBrief the server handed us, and the guild rosters.
     fn seed_world(&mut self) {
-        self.identities
-            .insert(self.account.id, self.account.identity_key.clone());
-        for a in self
+        let seen: Vec<(i64, String)> = self
             .friends
             .iter()
             .chain(self.incoming_requests.iter())
             .chain(self.outgoing_requests.iter())
             .chain(self.dms.iter().map(|d| &d.peer))
-        {
-            self.identities.insert(a.id, a.identity_key.clone());
+            .map(|a| (a.id, a.identity_key.clone()))
+            .collect();
+        for (id, key) in seen {
+            self.learn_identity(id, &key);
         }
-        for g in &self.guilds {
-            let roster = self.guild_members.entry(g.id).or_default();
-            roster.insert(g.owner_id);
-            roster.insert(self.account.id);
+        let guilds = std::mem::take(&mut self.guilds);
+        self.guild_members
+            .retain(|id, _| guilds.iter().any(|g| g.id == *id));
+        for g in &guilds {
+            self.seed_roster(g);
         }
+        self.guilds = guilds;
+        self.recipients_changed = true;
     }
 
-    /// Who a channel's Megolm session must be shared with: the DM peer, or
-    /// (guild channels) the owner + ourselves + every member discovered via
-    /// `MemberJoined`. The sender's current session reaches exactly these
-    /// accounts; history before a member's join point stays unreadable by
-    /// design (ADR 0001).
-    pub fn channel_peer_ids(&self, channel_id: i64) -> Vec<i64> {
-        if let Some(dm) = self.dms.iter().find(|d| d.channel.id == channel_id) {
-            return vec![dm.peer.id];
+    /// Take over a guild's member list. An empty one means the server did
+    /// not say (every guild has at least its owner): then only owner and
+    /// self are certain, next to whoever we saw joining.
+    fn seed_roster(&mut self, guild: &GuildInfo) {
+        for a in &guild.members {
+            self.learn_identity(a.id, &a.identity_key);
         }
-        let Some(g) = self
+        let own_id = self.account.id;
+        let roster = self.guild_members.entry(guild.id).or_default();
+        if guild.members.is_empty() {
+            roster.extend([guild.owner_id, own_id]);
+        } else {
+            *roster = guild.members.iter().map(|a| a.id).collect();
+        }
+        self.recipients_changed = true;
+    }
+
+    /// Everybody but ourselves who may read a channel: the DM peer, or the
+    /// guild's members. `None` for a channel we do not know. History before
+    /// a member's join point stays unreadable by design (ADR 0001).
+    pub fn channel_peer_ids(&self, channel_id: i64) -> Option<Vec<i64>> {
+        if let Some(dm) = self.dms.iter().find(|d| d.channel.id == channel_id) {
+            return Some(vec![dm.peer.id]);
+        }
+        let g = self
             .guilds
             .iter()
-            .find(|g| g.channels.iter().any(|c| c.id == channel_id))
-        else {
-            return Vec::new();
+            .find(|g| g.channels.iter().any(|c| c.id == channel_id))?;
+        let mut ids: Vec<i64> = match self.guild_members.get(&g.id) {
+            Some(roster) => roster.iter().copied().collect(),
+            None => vec![g.owner_id],
         };
-        let mut ids: Vec<i64> = self
-            .guild_members
-            .get(&g.id)
-            .map(|r| r.iter().copied().collect())
-            .unwrap_or_default();
-        if !ids.contains(&g.owner_id) {
-            ids.push(g.owner_id);
+        ids.retain(|id| *id != self.account.id);
+        ids.sort_unstable();
+        Some(ids)
+    }
+
+    /// Sort [`MainState::channel_peer_ids`] by whether we may encrypt to
+    /// them (ADR 0009).
+    pub fn recipients(&self, channel_id: i64) -> Option<Recipients> {
+        let mut to = Recipients {
+            is_dm: self.dms.iter().any(|d| d.channel.id == channel_id),
+            ..Recipients::default()
+        };
+        for id in self.channel_peer_ids(channel_id)? {
+            match self.trust.key(id) {
+                Some(key) => to.trusted.push((id, key.to_string())),
+                None if self.trust.is_blocked(id) => to.blocked.push(id),
+                None => to.unknown.push(id),
+            }
         }
-        if !ids.contains(&self.account.id) {
-            ids.push(self.account.id);
+        Some(to)
+    }
+
+    /// Whether messages by `account_id` belong in a channel. `None` if we
+    /// cannot tell (yet): the channel is new to us, or the account is not on
+    /// the guild's member list right now.
+    pub(super) fn may_send_in(&self, channel_id: i64, account_id: i64) -> Option<bool> {
+        if self.dms.iter().any(|d| d.channel.id == channel_id) {
+            return Some(self.channel_peer_ids(channel_id)?.contains(&account_id));
         }
-        ids
+        let listed = self
+            .guilds
+            .iter()
+            .any(|g| !g.members.is_empty() && g.channels.iter().any(|c| c.id == channel_id));
+        let member = self.channel_peer_ids(channel_id)?.contains(&account_id);
+        // Without a full member list the roster is only what we discovered.
+        (member || !listed).then_some(true)
     }
 
     /// Drop a message from the live cache (an [`Envelope::Delete`] landed).
@@ -531,30 +634,41 @@ impl MainState {
             ids.remove(&target);
         }
     }
+}
 
-    /// Retry decryption for cached history rows that still have no plaintext
-    /// (e.g. loaded before the session share arrived), and rebuild
-    /// [`MainState::file_meta`] from the envelopes persisted in the store —
-    /// attachment rows from earlier runs already carry their placeholder
-    /// plaintext, so the retry loop below would never visit them again (and
-    /// our own sent rows are outside it by design: the engine holds no
-    /// self-import). The heavy lifting lives in [`retry_undecrypted`] /
-    /// [`load_file_envelopes`], which touch engine and store only — the WS
-    /// `Ready` path runs them on the crypto worker; this method remains for
-    /// callers that already hold the world (history pagination).
-    pub fn backfill_plaintexts(&mut self, store: &Arc<Mutex<Store>>, channel_id: i64) {
-        let known: HashSet<i64> = self.file_meta.keys().copied().collect();
-        for (id, fe) in load_file_envelopes(store, channel_id, &known) {
-            self.file_meta.insert(id, fe);
+/// The user accepts `key` as `account_id`'s new Identity Key (ADR 0009):
+/// drop everything set up with the previous one, open what the peer sent in
+/// the meantime, and share our session keys with them again. `false` if the
+/// account does not present that key (any more).
+pub fn accept_identity(
+    state: &Arc<Mutex<ClientState>>,
+    store: &Arc<Mutex<Store>>,
+    ctx: &eframe::egui::Context,
+    rt: &tokio::runtime::Handle,
+    account_id: i64,
+    key: &str,
+) -> bool {
+    let (engine, net, q, job) = {
+        let mut st = guard(state);
+        let (q, generation) = (Arc::clone(&st.jobs), st.ws_generation);
+        let Some(m) = st.main_mut() else { return false };
+        if !m.trust.accept(account_id, key) {
+            return false;
         }
-        let Some(engine) = self.engine.clone() else {
-            return;
-        };
-        let (_, files) = retry_undecrypted(&engine, self.account.id, store, channel_id);
-        for (id, fe) in files {
-            self.file_meta.insert(id, fe);
-        }
+        m.claim_waits.remove(&account_id);
+        let items = Vec::new(); // what we hold of theirs
+        let job = CryptoJob::Mailbox { generation, items };
+        (m.engine.clone(), m.net.clone(), q, job)
+    };
+    if let Some(engine) = engine {
+        engine.forget_peer(account_id, key);
     }
+    worker::stage_crypto_job(&q, job, state, store, ctx);
+    if let Some(h) = net {
+        crate::sharing::kick(state, &h.net, rt);
+    }
+    crate::call::identity_accepted(state, rt, account_id);
+    true
 }
 
 /// Ascending by id, with optimistic temps (negative ids) kept at the tail.
@@ -570,15 +684,6 @@ fn sort_messages(v: &mut [MessageDto]) {
 // ClientState
 // ---------------------------------------------------------------------------
 
-/// A crypto engine built by the login/restore task before the WS `Ready`
-/// arrives, so the first mailbox batch (session shares!) can decrypt the
-/// moment the world exists.
-pub struct EngineBoot {
-    pub engine: Arc<Engine>,
-    /// Persisted outbound-Megolm channel set loaded alongside the engine.
-    pub outbound: HashSet<i64>,
-}
-
 /// Root state. `ws_generation` invalidates stale WS loops: every spawned
 /// loop carries the generation current at its start and exits once the
 /// counter moves (logout, or a new login superseding it).
@@ -587,8 +692,12 @@ pub struct ClientState {
     pub ws_generation: u64,
     /// Last login/restore failure to show on the login view.
     pub login_error: Option<String>,
-    /// Engine staged by login/restore, consumed by the first WS `Ready`.
-    pub pending_engine: Option<EngineBoot>,
+    /// Engine staged by login/restore, consumed by the first WS `Ready`, so
+    /// the first mailbox batch (session shares!) can decrypt the moment the
+    /// world exists.
+    pub pending_engine: Option<Arc<Engine>>,
+    /// Store of the Account that just signed in, for the UI to switch to.
+    pub store: Option<Arc<Mutex<Store>>>,
     /// Deferred crypto/store work drained by the crypto worker
     /// (see [`stage_crypto_job`]); owned here so each session has its own
     /// worker lifecycle and stale jobs die with the generation.
@@ -602,6 +711,7 @@ impl ClientState {
             ws_generation: 0,
             login_error: None,
             pending_engine: None,
+            store: None,
             jobs: Arc::new(worker::CryptoQueue::default()),
         }
     }
@@ -694,54 +804,88 @@ mod tests {
             channel: channel(200, None, ChannelKind::Dm, "dm"),
             peer: peer.clone(),
         }];
-        MainState::from_ready(
-            me,
-            vec![owner.clone()],
-            vec![],
-            vec![],
-            guilds,
-            dms,
-            Vec::new(),
-            None,
-        )
+        MainState::from_ready(me, vec![owner.clone()], vec![], vec![], guilds, dms, None)
     }
 
     #[test]
-    fn dm_roster_is_just_the_peer() {
+    fn dm_recipient_is_just_the_peer() {
         let m = world();
-        assert_eq!(m.channel_peer_ids(200), vec![3]);
+        assert_eq!(m.channel_peer_ids(200), Some(vec![3]));
+        assert_eq!(m.channel_peer_ids(999), None, "unknown channel");
     }
 
+    /// Without a member list (older cache) owner and self are certain, and
+    /// joins seen since widen that; a reconnect does not forget them.
     #[test]
-    fn guild_roster_seeds_owner_and_self_then_widens() {
+    fn guild_roster_without_a_member_list_grows_from_events() {
         let mut m = world();
         m.seed_world();
-        let sorted = |mut v: Vec<i64>| {
-            v.sort_unstable();
-            v
-        };
-        // Owner + self, nobody else discovered yet.
-        assert_eq!(sorted(m.channel_peer_ids(101)), vec![1, 2]);
-        // A MemberJoined discovery widens the share roster.
+        assert_eq!(m.channel_peer_ids(101), Some(vec![2]));
         m.guild_members.entry(100).or_default().insert(9);
-        assert_eq!(sorted(m.channel_peer_ids(101)), vec![1, 2, 9]);
-        // Leaving shrinks it again.
-        m.guild_members.get_mut(&100).unwrap().remove(&9);
-        assert_eq!(sorted(m.channel_peer_ids(101)), vec![1, 2]);
-        // Unknown channel shares with nobody.
-        assert!(m.channel_peer_ids(999).is_empty());
+        m.seed_world();
+        assert_eq!(m.channel_peer_ids(101), Some(vec![2, 9]));
+        assert_eq!(
+            m.may_send_in(101, 77),
+            Some(true),
+            "a member we may not know"
+        );
+        assert_eq!(m.may_send_in(999, 2), None, "unknown channel");
+        assert_eq!(m.may_send_in(200, 3), Some(true));
+        assert_eq!(m.may_send_in(200, 2), Some(false), "not their DM");
+    }
+
+    /// A member list is the whole truth: it adds members we never saw join
+    /// and drops those who left while we were away.
+    #[test]
+    fn guild_roster_follows_the_member_list() {
+        let mut m = world();
+        m.guild_members.entry(100).or_default().insert(9);
+        m.guilds[0].members = vec![brief(1, "me"), brief(2, "owner"), brief(4, "dora")];
+        m.recipients_changed = false;
+        m.seed_world();
+        assert_eq!(m.channel_peer_ids(101), Some(vec![2, 4]));
+        assert_eq!(m.trust.key(4), Some("identity-4"), "learned from the list");
+        assert_eq!(m.account_name(4), "dora");
+        assert!(m.recipients_changed, "keys may have to be shared");
+        assert_eq!(m.may_send_in(101, 4), Some(true));
+        assert_eq!(m.may_send_in(101, 77), None, "not listed right now");
+
+        // A guild we are no longer in keeps no roster.
+        m.resync_guilds(vec![]);
+        assert!(m.guild_members.is_empty());
     }
 
     #[test]
-    fn seed_world_learns_every_visible_identity() {
+    fn recipients_are_sorted_by_trust() {
+        let mut m = world();
+        m.guilds[0].members = vec![brief(1, "me"), brief(2, "owner"), brief(4, "dora")];
+        let mut keyless = brief(5, "eve");
+        keyless.identity_key.clear();
+        m.guilds[0].members.push(keyless);
+        m.seed_world();
+        m.learn_identity(4, "another key");
+        assert_eq!(
+            m.recipients(101),
+            Some(Recipients {
+                is_dm: false,
+                trusted: vec![(2, "identity-2".into())],
+                unknown: vec![5],
+                blocked: vec![4],
+            })
+        );
+        assert_eq!(m.recipients(999), None);
+    }
+
+    #[test]
+    fn seed_world_pins_every_visible_identity_but_our_own() {
         let mut m = world();
         m.seed_world();
-        assert_eq!(m.identities.get(&1).map(String::as_str), Some("identity-1"));
-        assert_eq!(m.identities.get(&2).map(String::as_str), Some("identity-2"));
-        assert_eq!(m.identities.get(&3).map(String::as_str), Some("identity-3"));
-        // Re-seeding after a reconnect must not lose anything.
+        assert_eq!(m.trust.key(2), Some("identity-2"));
+        assert_eq!(m.trust.key(3), Some("identity-3"));
+        assert_eq!(m.trust.pin(1), None, "ourselves is no matter of trust");
+        // Re-seeding after a reconnect must not lose or block anything.
         m.seed_world();
-        assert_eq!(m.identities.len(), 3);
+        assert!(m.trust.key(2).is_some() && m.trust.key(3).is_some());
     }
 
     #[test]
@@ -798,135 +942,5 @@ mod tests {
         ] {
             assert!(!is_image_name(name), "{name} should not be an image");
         }
-    }
-
-    /// Minimal in-memory [`crate::crypto::KeyStore`] so state tests can run
-    /// a real engine (the crypto crate's own `MemKeyStore` is test-gated).
-    #[derive(Default)]
-    struct TestKeys(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
-
-    impl crate::crypto::KeyStore for TestKeys {
-        fn get(&self, scope: &str) -> Option<Vec<u8>> {
-            self.0.lock().unwrap().get(scope).cloned()
-        }
-        fn put(&self, scope: &str, blob: &[u8]) {
-            self.0.lock().unwrap().insert(scope.into(), blob.to_vec());
-        }
-        fn delete(&self, scope: &str) {
-            self.0.lock().unwrap().remove(scope);
-        }
-    }
-
-    /// The receive path end-to-end up to the network boundary: a File
-    /// envelope Megolm-encrypted into the channel decrypts during history
-    /// backfill, lands in `file_meta` keyed by MESSAGE id, and its stored
-    /// plaintext is the "[file: name (size)]" placeholder.
-    #[test]
-    fn file_envelope_backfill_stashes_meta_and_plaintext() {
-        use crate::crypto::Engine;
-        use bysyc_common::protocol::AttachmentMeta;
-
-        const CH: i64 = 101;
-        const MSG: i64 = 55;
-        const SENDER: i64 = 2;
-        const ATT: i64 = 300;
-
-        let engine = Engine::new(Arc::new(TestKeys::default()), "pass".into()).unwrap();
-        let fe = Envelope::File {
-            name: "cat.png".into(),
-            size: 12345,
-            nonce: "bm9uY2U=".into(),
-            key: "a2V5".into(),
-            attachment_id: ATT,
-        };
-        // "Send" it: encrypt, then hand ourselves the index-0 session key
-        // exactly the way a real receiver's mailbox share would.
-        let (_, ct) = engine.megolm_encrypt(CH, &fe.to_json().unwrap()).unwrap();
-        let share = engine.drain_pending_shares().pop().unwrap();
-        engine
-            .megolm_import(CH, SENDER, &share.session_id, &share.session_key)
-            .unwrap();
-
-        let store = Arc::new(Mutex::new(
-            Store::open(std::path::Path::new(":memory:")).expect("open store"),
-        ));
-        let dto = bysyc_common::protocol::MessageDto {
-            id: MSG,
-            channel_id: CH,
-            sender_id: SENDER,
-            kind: MessageKind::Chat,
-            content: ct,
-            reply_to: None,
-            attachment: Some(AttachmentMeta {
-                id: ATT,
-                name: "cat.png".into(),
-                size: 12361,
-                nonce: "bm9uY2U=".into(),
-                encrypted: true,
-            }),
-            created_at_ms: 1,
-        };
-        {
-            let s = guard(&store);
-            let _ = s.append_message(&dto);
-        }
-
-        let mut m = world();
-        m.engine = Some(Arc::new(engine));
-        assert!(m.file_meta.is_empty());
-        m.backfill_plaintexts(&store, CH);
-
-        let stashed = m
-            .file_meta
-            .get(&MSG)
-            .cloned()
-            .expect("file envelope stashed");
-        assert_eq!(stashed, fe, "stashed by message id, not attachment id");
-        assert!(!m.file_meta.contains_key(&ATT), "keyed by message id");
-        assert_eq!(
-            guard(&store).plaintext(MSG).as_deref(),
-            Some("[file: cat.png (12.1 KiB)]")
-        );
-    }
-
-    /// The restart path for attachments: rows sent or decrypted in an
-    /// earlier run already carry their plaintext (so the undecrypted-retry
-    /// set is empty), and only the persisted envelope can bring the chip
-    /// back. The rebuild runs even without an engine — it touches no crypto.
-    #[test]
-    fn file_envelopes_rebuild_meta_after_restart() {
-        const CH: i64 = 101;
-        const MSG: i64 = 77;
-        let store = Arc::new(Mutex::new(
-            Store::open(std::path::Path::new(":memory:")).expect("open store"),
-        ));
-        let fe = Envelope::File {
-            name: "cat.png".into(),
-            size: 12345,
-            nonce: "bm9uY2U=".into(),
-            key: "a2V5".into(),
-            attachment_id: 300,
-        };
-        {
-            let s = guard(&store);
-            let _ = s.append_message(&bysyc_common::protocol::MessageDto {
-                id: MSG,
-                channel_id: CH,
-                sender_id: 7,
-                kind: MessageKind::Chat,
-                content: "ct".into(),
-                reply_to: None,
-                attachment: None,
-                created_at_ms: 1,
-            });
-            let _ = s.set_file_envelope(MSG, &fe.to_json().unwrap());
-            let _ = s.set_plaintext(MSG, &file_row_text(&fe));
-        }
-        // A "restarted" world: empty `file_meta`, nothing left to decrypt.
-        let mut m = world();
-        assert!(m.file_meta.is_empty());
-        assert!(guard(&store).undecrypted(CH).is_empty());
-        m.backfill_plaintexts(&store, CH);
-        assert_eq!(m.file_meta.get(&MSG), Some(&fe));
     }
 }

@@ -48,3 +48,5 @@ axum = { version = "0.8", features = ["ws"] }
 bysyc-common = { workspace = true }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
 futures-util = "0.3"
+# atexit: the test harness removes its containers when the process ends.
+libc = "0.2"

@@ -40,14 +40,28 @@ lives in `server/src/routes.rs`, with each module owning its own
 - **Auth rate limits**: `POST /auth/register` and `POST /auth/login`
   share a budget of `AUTH_RATE_PER_MIN` requests a minute per client
   address (default `5`; an IPv6 /64 counts as one address). Sign-ins
-  are further limited to 10 a minute per username, wherever they come
-  from; addresses that signed in to that account before are exempt, so
-  nobody can lock an account's holder out. Both answer `429`
+  are further limited per username, see below. Both answer `429`
   (`ErrorCode::RateLimited`). `TRUSTED_PROXY_HOPS` is the number of
   reverse proxies in front of the server (default `0`; `1` behind
   Caddy): the client address is that many entries from the right of
   `X-Forwarded-For`, and the direct peer when it is `0` or the header
   is shorter. Budgets are per server process.
+- **Sign-ins per username**: 10 a minute, wherever they come from. Once
+  those are spent, 5 more are admitted from addresses with no attempt at
+  this username in the last minute, one each. What this means for the
+  account's holder while others keep trying the username:
+  - From a *known address* they always get in. An address becomes known
+    by registering or signing in successfully, and stays so for 90 days
+    after the last sign-in; the 20 most recent are kept per account.
+    They are stored in Redis, hashed, and hold across restarts and server
+    processes, for as long as the Redis data does.
+  - From a new address they get in as long as the others use few
+    addresses. With the default settings, seven are enough to use up
+    both budgets every minute, and then a sign-in from a new address may
+    be refused until they stop.
+
+  The per-address budget applies in every case, and signed-in devices are
+  not affected by any of this.
 
 ## Error envelope
 
@@ -66,7 +80,7 @@ Every failing REST response is a JSON `ApiError` (`common/src/protocol.rs`):
 | `not_found` | 404 | no such id, or not visible to the caller |
 | `username_taken` | 400 | registration with an existing username |
 | `invalid_invite` | 400 | registration or guild-join code unknown/expired/exhausted |
-| `rate_limited` | 429 | too many auth attempts, or the recipient's mailbox is full |
+| `rate_limited` | 429 | too many auth attempts, the recipient's mailbox is full, or too many uploads are waiting to be sent |
 | `voice_channel_full` | 409 | voice channel already at the 6-participant cap |
 | `protocol_version` | 400 | `protocol` parameter is not `3` |
 | `invalid_request` | 400 | malformed body, bad enum, `Dm` where only text/voice allowed |
@@ -100,7 +114,7 @@ keys belong to the identity key they were uploaded under.
 
 | Method & path | Body | Success | Notes |
 |---|---|---|---|
-| `PUT /keys/identity` | `{ "identity_key": "<b64>" }` | `204` | stores the long-term identity key on the caller's account; a key that differs from the current one also deletes the account's one-time keys |
+| `PUT /keys/identity` | `{ "identity_key": "<b64>" }` | `204` | stores the long-term identity key on the caller's account; a key that differs from the current one also deletes the account's one-time keys; `Unauthorized` once a newer sign-in has replaced the session, so the key stored is always the newest device's |
 | `POST /keys/otk` | `UploadOtkRequest { one_time_keys: Vec<String> }` | `204` | each entry is `"key_id:b64pubkey"` (the id is 1-64 bytes without `:`); at most 50 per call and 200 pooled (`InvalidRequest` beyond that); last key_id wins on duplicate |
 | `GET /keys/otk` | none | `OtkCountResponse { count }` | how many of the caller's own one-time keys are unclaimed |
 | `GET /keys/{account_id}` | none | `ClaimedKeys { identity_key, one_time_key }` | for Friends and guild co-members of the account, `Forbidden` otherwise (unknown accounts included); atomically claims (deletes) one one-time key so it is handed out at most once; `InvalidRequest` if the account has no identity key; `one_time_key` is `null` (not an error) when the pool is empty or the caller has already claimed 5 of this account's keys within the hour |
@@ -112,18 +126,23 @@ presence. Guild and channel names are 1-100 characters without control
 characters. Owner-only routes answer `Forbidden` to everyone else, and to
 an Owner who has left the guild.
 
+Whoever gains a channel (by creating or joining a guild, a channel being
+created, or a DM being opened) receives its events on their open gateway
+connection without doing anything. Every message sent there after the
+request returned arrives, following the event that announces the channel.
+
 | Method & path | Body | Success | Notes |
 |---|---|---|---|
 | `POST /guilds` | `CreateGuildRequest { name }` | `GuildInfo` | caller becomes Owner and is auto-inserted as a Member; two default channels created (text `general`, voice `general`) |
 | `GET /guilds` | none | `Vec<GuildInfo>` | guilds the caller is a Member of |
-| `POST /guilds/join` | `JoinGuildRequest { code }` | `GuildInfo` | consumes one use; `InvalidInvite` if unknown/expired/exhausted; idempotent re-join returns the guild without consuming a use; existing Members pushed `MemberJoined`, the joiner pushed `GuildJoined` |
+| `POST /guilds/join` | `JoinGuildRequest { code }` | `GuildInfo` | consumes one use; `InvalidInvite` if unknown/expired/exhausted; idempotent re-join returns the guild without consuming a use; existing Members pushed `MemberJoined`, the joiner pushed `GuildJoined` and then a `VoiceState` for each of its voice channels |
 | `POST /guilds/{guild_id}/channels` | `CreateChannelRequest { name, kind }` | `ChannelInfo` | Owner-only; `kind` must be `Text` or `Voice` (`Dm` is rejected with `InvalidRequest`); members pushed `ChannelCreated` |
 | `POST /guilds/{guild_id}/invites` | `CreateGuildInviteRequest { max_uses: Option<i64>, ttl_secs: Option<i64> }` | `GuildInviteDto` | Owner-only; both limits optional (`None` = unconstrained), `max_uses` at least 1, `ttl_secs` from 1 to ten years; expiry computed DB-side from `now()` |
 | `GET /guilds/{guild_id}/invites` | none | `Vec<GuildInviteDto>` | Owner-only; the invites that can still be redeemed, soonest to expire first |
 | `DELETE /guilds/{guild_id}/invites/{code}` | none | `204` | Owner-only; revokes the invite, Members who joined with it stay; `NotFound` if the guild has no such invite |
 | `POST /guilds/{guild_id}/leave` | none | `204` | the Owner may leave; the Guild persists ownerless in v1 (no transfer/dissolution); `NotFound` if not a member; remaining members pushed `MemberLeft`. Access ends at once: the leaver is taken out of the guild's Calls (`VoiceState` published) and their gateway connection stops receiving its channels |
-| `DELETE /channels/{channel_id}` | none | `204` | Owner-only; deletes the channel (messages cascade via FK, attachments' message links become NULL); DM channels are not deletable here (`NotFound`); members pushed `ChannelDeleted` |
-| `POST /dms` | `OpenDmRequest { account_id }` | `DmChannel` | requires an accepted friendship (else `Forbidden`); idempotent (returns the existing channel for the pair); the peer's username becomes the synthesized channel name |
+| `DELETE /channels/{channel_id}` | none | `204` | Owner-only; deletes the channel (messages cascade via FK, attachments' message links become NULL); DM channels are not deletable here (`NotFound`); members pushed `ChannelDeleted`. Attachment objects are removed in the background afterwards |
+| `POST /dms` | `OpenDmRequest { account_id }` | `DmChannel` | requires an accepted friendship (else `Forbidden`); idempotent (returns the existing channel for the pair); the peer's username becomes the synthesized channel name; when it is new, both sides are pushed `DmOpened`, each with the other as `peer` |
 | `GET /dms` | none | `Vec<DmChannel>` | the caller's open DM channels with the peer brief on each side |
 
 ## Messages (`server/src/messages.rs`)
@@ -141,7 +160,7 @@ reopens the same DM.
 |---|---|---|---|
 | `POST /channels/{id}/messages` | `SendMessageRequest { kind, content, reply_to, attachment_id }` | `MessageDto` | caller must be a guild member, or a DM participant who is still Friends with the other side (else `Forbidden`); `content` is base64 ciphertext, at most 64 KiB decoded; `reply_to` must reference a message in this channel; the *sender* gets the DTO as the HTTP response (it is NOT echoed over the gateway); other `chan:{id}` subscribers receive it via pub/sub |
 | `GET /channels/{id}/messages` | query `before=<id>&limit=<1..100>` | `MessagePage { messages, has_more }` | one page of history, oldest-first; control messages included (clients filter); omit `before` for the newest page; `limit` defaults to 50 and clamps to 1..100; `has_more` signals an older page |
-| `DELETE /channels/{id}/messages/{message_id}` | none | `204` | sender-only (anyone else's message yields `Forbidden`); drops the row plus any attachment row/object (object removal is best-effort); pushes `MessageDeleted` to all `chan:{id}` subscribers, the deleter included (the `204` carries no body) |
+| `DELETE /channels/{id}/messages/{message_id}` | none | `204` | sender-only (anyone else's message yields `Forbidden`); drops the row plus any attachment row/object (object removal is best-effort, in the background); pushes `MessageDeleted` to all `chan:{id}` subscribers, the deleter included (the `204` carries no body) |
 
 ## Attachments (`server/src/attachments.rs`)
 
@@ -151,14 +170,20 @@ other endpoint keeps axum's 2 MB default.
 
 | Method & path | Body | Success | Notes |
 |---|---|---|---|
-| `POST /attachments` | `CreateAttachmentRequest { name, size, nonce }` | `CreateAttachmentResponse { attachment: AttachmentMeta, upload_url }` | reserves a row and returns a 15-min presigned `PUT` URL; the client encrypts on-device and PUTs exactly `size` bytes of raw ciphertext to `upload_url` (no auth header; the SigV4 query signature is the authorization); `encrypted: true` |
-| `POST /attachments/image` | raw WebP bytes | `ImageUploadResponse { attachment: AttachmentMeta }` | the deliberate ADR-0001 exception: the Instance receives the raw bytes, validates them as WebP (RIFF/WEBP magic, not Content-Type), and stores them itself under a server-assigned `img_...webp` name; `encrypted: false`, empty nonce; no `upload_url` (bytes are already in object storage) |
+| `POST /attachments` | `CreateAttachmentRequest { name, size, nonce }` | `CreateAttachmentResponse { attachment: AttachmentMeta, upload_url }` | reserves a row (`name` is opaque to the Instance; clients send `attachment` and keep the real name inside the message) and returns a 15-min presigned `PUT` URL; the client encrypts on-device and PUTs exactly `size` bytes of raw ciphertext to `upload_url` (no auth header; the SigV4 query signature is the authorization); `encrypted: true` |
+| `POST /attachments/image` | raw WebP bytes | `ImageUploadResponse { attachment: AttachmentMeta }` | for clients from before protocol v3 only (newer ones encrypt images like any other file): the Instance receives the raw bytes, validates them as WebP (RIFF/WEBP magic, not Content-Type), and stores them itself under a server-assigned `img_...webp` name; `encrypted: false`, empty nonce; no `upload_url` (bytes are already in object storage) |
 | `GET /attachments/{id}/download-url` | none | `DownloadUrlResponse { url, expires_at_ms }` | 10-min presigned `GET`, for whoever may currently send in the channel the attachment was sent to; before it is sent, only for its uploader; `Forbidden` otherwise |
 
 To attach a file to a message, reserve it via `POST /attachments`,
 upload the ciphertext, then pass the returned `attachment.id` as
 `SendMessageRequest.attachment_id`; `messages.rs` claims the row on
 send.
+
+An attachment that no message has claimed 24 hours after it was reserved
+is removed, row and object; sending it then fails like any unknown id. An
+account can have 50 such attachments at a time, and at most 10 times
+`ATTACHMENT_MAX_MB` in total; `RateLimited` beyond that, on both routes,
+until some are sent or removed.
 
 ## Mailbox (`server/src/mailbox.rs`)
 
@@ -205,6 +230,12 @@ then run until either side closes. On disconnect: clear the presence key,
 leave any voice channel, fan out `Presence{online:false}`. The REST
 session survives disconnect.
 
+`Ready` says nothing about Calls. Right after it comes a `VoiceState` for
+every *occupied* voice channel the account can see, so a client clears its
+view of Calls on `Ready` and treats channels it hears nothing about as
+empty. The last `VoiceState` received for a channel is always the current
+one.
+
 An account has one live connection. A newer one takes over presence, and
 the older one closes and leaves its Calls.
 
@@ -217,6 +248,7 @@ even a pong) arrives for 75 seconds is closed. Close codes:
 | `1000` | replaced by a newer connection of this account | |
 | `1001` | nothing heard for 75 seconds | reconnect |
 | `1011` | the server could not set the connection up | reconnect with backoff |
+| `1012` | the server is stopping or restarting | reconnect with backoff |
 | `1013` | this connection missed events | reconnect, and backfill history over REST |
 
 Limits: a frame over 128 KiB is answered with `InvalidRequest`, one over
@@ -228,10 +260,10 @@ The client sends `WsClientMsg { id, body }` where `body` is a
 
 | `WsClientBody` | Server effect |
 |---|---|
-| `Heartbeat` | refresh presence TTL and re-sync the subscription set (the sync point after joining a guild or opening a DM) |
+| `Heartbeat` | refresh presence TTL and re-sync the subscription set; not needed after gaining a channel |
 | `Typing { channel_id }` | fanned out to `chan:{channel_id}` as `WsServerBody::Typing`; `Forbidden` unless the caller may send in the channel |
 | `AckMailbox { ids }` | deletes the acknowledged mailbox rows (idempotent) and delivers the next page of a longer backlog; at most 1024 ids per message |
-| `VoiceJoin { channel_id }` | joins the call; 6-participant cap (`VoiceChannelFull`); replies with a direct `VoiceState` and publishes a fresh `VoiceState` to the channel |
+| `VoiceJoin { channel_id }` | joins the call; 6-participant cap (`VoiceChannelFull`); publishes a fresh `VoiceState` to the channel, and one to the caller, who may therefore receive it twice |
 | `VoiceLeave` | leaves the current call (the wire carries no channel id; the server looks it up); remaining participants get a fresh `VoiceState` |
 | `CallSignal { call_id, to, kind }` | relays `CallSignalKind::Sealed` (base64 ciphertext, same limits as a message) or `Hangup` to `to`; every other kind is `InvalidRequest`; `Forbidden` unless both peers are in the call (voice channel participants who are Members of its guild, or the DM pair, still Friends, for a Private Call) |
 
@@ -239,10 +271,12 @@ The server sends `WsServerMsg { id: Option<i64>, body }` where `body`
 is a `WsServerBody` variant. Besides the direct replies above, the
 server pushes: `Message`, `MessageDeleted`, `MailboxAppend`,
 `Presence`, `Typing`, `FriendRequested`, `FriendRequestAccepted`,
-`FriendRemoved`, `GuildJoined`, `ChannelCreated`, `ChannelDeleted`,
-`MemberLeft`, `MemberJoined`, `VoiceState`, `CallSignal`, and `Error`
+`FriendRemoved`, `GuildJoined`, `DmOpened`, `ChannelCreated`,
+`ChannelDeleted`, `MemberLeft`, `MemberJoined`, `VoiceState`, `CallSignal`, and `Error`
 (`{ reply_to, code, message }`, attributing a failed client message
-by echoing its `id`). The pub/sub topic families are `acct:{id}`
+by echoing its `id`). An event may arrive more than once, a `Message` of
+a newly gained channel in particular; clients go by the ids. The pub/sub
+topic families are `acct:{id}`
 (directed), `chan:{id}` (channel-scoped) and `ctl:{id}` (instructions to
 the gateway itself, never forwarded to clients); a small pool of shared
 subscriber workers owns every Redis subscription in the process (see

@@ -7,8 +7,11 @@
 //! engine thread ([`spawn_session`]) owns the UDP socket,
 //! the cpal streams and the TURN client, and drives the core.
 //!
-//! Signaling travels over the account WebSocket as
-//! `WsClientBody::CallSignal`; `call_id` is the voice channel id (channel
+//! Signaling travels over the account WebSocket as sealed
+//! `WsClientBody::CallSignal`s (see [`super::signal`]). The SDP inside names
+//! the DTLS fingerprint of the peer, and str0m drops a connection whose
+//! certificate does not match it; so media is as authentic as the signals.
+//! `call_id` is the voice channel id (channel
 //! calls) or the DM channel id (private calls). Role assignment uses the
 //! total order on account ids: the lower id offers, which makes glare
 //! impossible in the normal flow; the simultaneous-offer case is resolved by
@@ -42,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bysyc_common::protocol::{AccountBrief, CallSignalKind, TurnInfo, WsClientBody, WsClientMsg};
+use bysyc_common::protocol::{AccountBrief, CallSignalKind, TurnInfo};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::media::{Direction, MediaKind, Mid, Pt};
 use str0m::net::{Protocol, Receive};
@@ -50,8 +53,9 @@ use str0m::rtp::{ExtensionValues, RtpWrite, SeqNo, Ssrc};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use super::audio::{AudioIo, FRAME_SAMPLES, MicEncoder, PeerDecoder, PeerSink, SpscRing};
-use super::turn::TurnClient;
-use crate::net::{NetHandle, next_msg_id};
+use super::signal::SignalSender;
+use super::turn::{TurnClient, credentials_expiry};
+use crate::net::NetHandle;
 
 /// Mesh participant cap (matches `VoiceChannelFull` on the server).
 pub const MAX_PARTICIPANTS: usize = 6;
@@ -69,6 +73,18 @@ const UI_REFRESH: Duration = Duration::from_millis(100);
 /// the session ends with "no answer" (the callee's prompt auto-declines at
 /// the same duration).
 const NO_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long after joining a voice channel its participant list may still
+/// come without us: a snapshot taken before the Instance added us.
+const JOIN_GRACE: Duration = Duration::from_secs(15);
+/// Candidates kept per peer until its offer or answer arrives (and in all
+/// for peers not in the roster yet), and offers kept until their sender
+/// shows up in the roster.
+const MAX_EARLY_CANDIDATES: usize = 64;
+const MAX_EARLY_OFFERS: usize = 16;
+/// TURN credentials are fetched again this often, or a minute before they
+/// expire if that is sooner.
+const TURN_REFETCH: Duration = Duration::from_secs(10 * 60);
+const TURN_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 /// Opus payload type in str0m's default codec config; both endpoints run
 /// this client, so the static PT is exactly negotiated.
 const OPUS_PT: u8 = 111;
@@ -120,7 +136,7 @@ pub struct UiState {
 }
 
 impl UiState {
-    fn new(call_id: i64, kind: CallKind) -> Self {
+    pub(super) fn new(call_id: i64, kind: CallKind) -> Self {
         UiState {
             call_id,
             kind,
@@ -149,14 +165,17 @@ impl UiState {
 
 /// Commands the overlay and entry points feed into a running session.
 pub enum SessionCmd {
-    /// One relayed signaling message (already filtered to this call).
+    /// One unsealed signaling message (already filtered to this call).
     Signal { from: i64, kind: CallSignalKind },
+    /// The Instance says this peer's call is over; it cannot prove that the
+    /// peer said so.
+    UnsealedHangup { from: i64 },
     /// Complete participant snapshot for a channel call (includes us).
     Roster(Vec<AccountBrief>),
-    /// Result of the `GET /turn` fetch.
-    Turn(Result<TurnInfo, String>),
     /// Leave now; the engine sends Hangups and exits.
     Leave,
+    /// Exit without a word: another session takes over this call.
+    Abandon,
 }
 
 /// Handle held by the module registry; dropping it lets the engine exit on
@@ -182,7 +201,13 @@ pub struct SessionConfig {
     pub auto_offer_private: bool,
     /// Offer that arrived before the session existed (incoming private call).
     pub initial_offer: Option<(i64, String)>,
+    /// We were in this voice channel before: the others may still hold a
+    /// connection to our previous session, so offer to everybody.
+    pub rejoin: bool,
+    /// Start muted.
+    pub muted: bool,
     pub net: NetHandle,
+    pub signals: SignalSender,
     pub rt: Option<tokio::runtime::Handle>,
     /// Preferred audio input device name (cpal), if any.
     pub input: Option<String>,
@@ -216,10 +241,12 @@ struct Peer {
     decoder: Option<PeerDecoder>,
     sink: Arc<PeerSink>,
     connected: bool,
+    /// The DTLS handshake succeeded with the fingerprint from the SDP.
+    secured: bool,
     /// Latest RTT from str0m PeerStats; None until the first report.
     rtt: Option<Duration>,
-    /// Candidates received before negotiation completed; flushed on
-    /// `MediaAdded`.
+    /// Candidates received before negotiation completed; flushed by
+    /// `open_send_stream`.
     remote_candidates: Vec<String>,
 }
 
@@ -234,8 +261,14 @@ pub struct SessionCore {
     peers: Vec<Peer>,
     roster: Vec<AccountBrief>,
     private_peer: Option<AccountBrief>,
-    /// Offers that arrived for accounts not yet known (roster lag).
+    /// Offers and candidates that arrived from accounts not yet known
+    /// (roster lag).
     deferred_offers: Vec<(i64, String)>,
+    early_candidates: Vec<(i64, String)>,
+    /// Until when a roster without us is taken for an old one.
+    join_by: Option<Instant>,
+    /// Offer to every participant, whatever the id order says.
+    offer_to_all: bool,
     local_addr: Option<SocketAddr>,
     host_candidates: Vec<SocketAddr>,
     turn_relay: Option<SocketAddr>,
@@ -267,6 +300,9 @@ impl SessionCore {
             roster: Vec::new(),
             private_peer: None,
             deferred_offers: Vec::new(),
+            early_candidates: Vec::new(),
+            join_by: Some(clock0 + JOIN_GRACE),
+            offer_to_all: false,
             local_addr: None,
             host_candidates: Vec::new(),
             turn_relay: None,
@@ -280,6 +316,11 @@ impl SessionCore {
             ended: false,
             end_status: None,
         }
+    }
+
+    /// See [`SessionConfig::rejoin`].
+    pub fn offer_to_all(&mut self) {
+        self.offer_to_all = true;
     }
 
     pub fn me_id(&self) -> i64 {
@@ -372,12 +413,17 @@ impl SessionCore {
         self.handle_offer(from, sdp, out);
     }
 
-    fn create_peer(&mut self, account: &AccountBrief, offer: bool, out: &mut Vec<OutSignal>) {
-        if self.peers.len() >= MAX_PARTICIPANTS.saturating_sub(1) {
-            return;
-        }
-        if self.peers.iter().any(|p| p.account.id == account.id) {
-            return;
+    /// Index of the new peer; `None` if the Call is full or has them already.
+    fn create_peer(
+        &mut self,
+        account: &AccountBrief,
+        offer: bool,
+        out: &mut Vec<OutSignal>,
+    ) -> Option<usize> {
+        if self.peers.len() >= MAX_PARTICIPANTS.saturating_sub(1)
+            || self.peers.iter().any(|p| p.account.id == account.id)
+        {
+            return None;
         }
         let rtc = Rtc::builder()
             .set_rtp_mode(true)
@@ -395,9 +441,17 @@ impl SessionCore {
             decoder: None,
             sink: sink.clone(),
             connected: false,
+            secured: false,
             rtt: None,
             remote_candidates: Vec::new(),
         };
+        self.early_candidates.retain_mut(|(from, line)| {
+            let theirs = *from == account.id;
+            if theirs {
+                peer.remote_candidates.push(std::mem::take(line));
+            }
+            !theirs
+        });
         seed_candidates(
             &mut peer,
             &self.host_candidates,
@@ -408,12 +462,15 @@ impl SessionCore {
         self.new_sinks.push(sink);
         self.peers.push(peer);
         let idx = self.peers.len() - 1;
-        // Late candidates advertised to earlier peers must also reach this
-        // one; re-emit host + turn candidates for it specifically.
-        self.emit_existing_candidates(idx, out);
+        // The offer first: it is what makes the other side ready for the
+        // candidates.
         if offer {
             self.send_offer(idx, out);
         }
+        // Late candidates advertised to earlier peers must also reach this
+        // one; re-emit host + turn candidates for it specifically.
+        self.emit_existing_candidates(idx, out);
+        Some(idx)
     }
 
     /// After creating a peer, tell it about candidates the other peers
@@ -469,7 +526,8 @@ impl SessionCore {
     }
 
     /// Replace a peer's Rtc with a fresh one (glare resolution: the peer's
-    /// offer wins over our pending offer).
+    /// offer wins over our pending offer; or the peer started over). Keeps
+    /// candidates that arrived ahead of the offer.
     fn reset_peer(&mut self, idx: usize) {
         let account = self.peers[idx].account.clone();
         self.dropped_sinks.push(self.peers[idx].sink.clone());
@@ -489,8 +547,9 @@ impl SessionCore {
             decoder: None,
             sink: sink.clone(),
             connected: false,
+            secured: false,
             rtt: None,
-            remote_candidates: Vec::new(),
+            remote_candidates: std::mem::take(&mut self.peers[idx].remote_candidates),
         };
         seed_candidates(
             &mut peer,
@@ -506,25 +565,19 @@ impl SessionCore {
     /// Full-participant snapshot (channel calls): reconcile peers and the
     /// roster. Peers absent from the roster are dropped; offers that arrived
     /// early are accepted once the account shows up. We ourselves missing
-    /// from the snapshot ends the session (kicked, channel deleted, …).
+    /// from the snapshot ends the session (kicked, channel deleted, …),
+    /// unless it may date from before we joined.
     pub fn apply_roster(&mut self, participants: &[AccountBrief], out: &mut Vec<OutSignal>) {
         if self.kind != CallKind::Channel {
             return;
         }
-        self.roster = participants.to_vec();
         if !participants.iter().any(|a| a.id == self.me_id) {
-            self.ended = true;
+            self.ended = self.join_by.is_none();
             return;
         }
-        // Add new arrivals (offer when we hold the lower id).
-        let current: Vec<i64> = self.peers.iter().map(|p| p.account.id).collect();
-        for account in participants {
-            if account.id == self.me_id || current.contains(&account.id) {
-                continue;
-            }
-            self.create_peer(account, self.me_id < account.id, out);
-        }
-        // Drop departures.
+        self.join_by = None;
+        self.roster = participants.to_vec();
+        // Drop departures, first: in a full Call they make room.
         let ids: Vec<i64> = participants.iter().map(|a| a.id).collect();
         self.peers.retain(|p| {
             let keep = ids.contains(&p.account.id);
@@ -533,6 +586,16 @@ impl SessionCore {
             }
             keep
         });
+        // Add new arrivals (offer when we hold the lower id).
+        let current: Vec<i64> = self.peers.iter().map(|p| p.account.id).collect();
+        for account in participants {
+            if account.id == self.me_id || current.contains(&account.id) {
+                continue;
+            }
+            self.create_peer(account, self.offer_to_all || self.me_id < account.id, out);
+        }
+        // Whoever arrives from here on starts from nothing, as usual.
+        self.offer_to_all = false;
         // Deferred offers now resolvable.
         if !self.deferred_offers.is_empty() {
             let deferred = std::mem::take(&mut self.deferred_offers);
@@ -548,14 +611,22 @@ impl SessionCore {
             CallSignalKind::Offer { sdp } => self.handle_offer(from, &sdp, out),
             CallSignalKind::Answer { sdp } => self.handle_answer(from, &sdp),
             CallSignalKind::Candidate { candidate, .. } => {
-                if let Some(peer) = self.peers.iter_mut().find(|p| p.account.id == from) {
-                    if peer.mid.is_some() {
+                match self.peers.iter_mut().find(|p| p.account.id == from) {
+                    Some(peer) if peer.send.is_some() => {
                         if let Ok(c) = Candidate::from_sdp_string(&candidate) {
                             peer.rtc.add_remote_candidate(c);
                         }
-                    } else {
-                        // Buffer until the m-line exists.
-                        peer.remote_candidates.push(candidate);
+                    }
+                    // Not negotiated yet: keep until it is.
+                    Some(peer) => {
+                        if peer.remote_candidates.len() < MAX_EARLY_CANDIDATES {
+                            peer.remote_candidates.push(candidate);
+                        }
+                    }
+                    None => {
+                        if self.early_candidates.len() < MAX_EARLY_CANDIDATES {
+                            self.early_candidates.push((from, candidate));
+                        }
                     }
                 }
             }
@@ -579,6 +650,16 @@ impl SessionCore {
         }
     }
 
+    /// See [`SessionCmd::UnsealedHangup`]: enough to stop ringing, not to
+    /// cut a connection that authenticated the peer. Who takes part in a
+    /// voice channel is up to the roster.
+    pub fn handle_unsealed_hangup(&mut self, from: i64, out: &mut Vec<OutSignal>) {
+        let secured = self.peers.iter().any(|p| p.account.id == from && p.secured);
+        if self.kind == CallKind::Private && !secured {
+            self.handle_signal(from, CallSignalKind::Hangup, out);
+        }
+    }
+
     fn handle_offer(&mut self, from: i64, sdp: &str, out: &mut Vec<OutSignal>) {
         match self.peers.iter().position(|p| p.account.id == from) {
             Some(idx) => {
@@ -590,6 +671,10 @@ impl SessionCore {
                     }
                     // else: our offer wins; drop theirs silently.
                 } else {
+                    if self.peers[idx].send.is_some() {
+                        // We never renegotiate, so the peer started over.
+                        self.reset_peer(idx);
+                    }
                     self.accept_offer(idx, sdp, out);
                 }
             }
@@ -600,12 +685,16 @@ impl SessionCore {
                     }
                     CallKind::Channel => self.roster.iter().find(|a| a.id == from).cloned(),
                 };
-                match known {
-                    Some(peer) => {
-                        self.create_peer(&peer, false, out);
-                        self.accept_offer(self.peers.len() - 1, sdp, out);
+                match known.and_then(|peer| self.create_peer(&peer, false, out)) {
+                    Some(idx) => self.accept_offer(idx, sdp, out),
+                    // Not listed yet, or no room until somebody is off the list.
+                    None if self.kind == CallKind::Channel => {
+                        self.deferred_offers.retain(|(id, _)| *id != from);
+                        if self.deferred_offers.len() < MAX_EARLY_OFFERS {
+                            self.deferred_offers.push((from, sdp.to_string()));
+                        }
                     }
-                    None => self.deferred_offers.push((from, sdp.to_string())),
+                    None => {}
                 }
             }
         }
@@ -770,6 +859,7 @@ impl SessionCore {
             }
             Event::Connected => {
                 peer.connected = true;
+                peer.secured = true;
                 if peer.decoder.is_none() {
                     peer.decoder = PeerDecoder::new(peer.sink.clone()).ok();
                 }
@@ -780,9 +870,11 @@ impl SessionCore {
                 IceConnectionState::Disconnected => {
                     peer.connected = false;
                 }
-                other => {
-                    let _ = other;
+                IceConnectionState::Connected | IceConnectionState::Completed => {
+                    // Back on another path (the first time, DTLS comes next).
+                    peer.connected = peer.secured;
                 }
+                _ => {}
             },
             Event::RtpPacket(pkt) => {
                 if let Some(dec) = peer.decoder.as_mut() {
@@ -826,6 +918,10 @@ impl SessionCore {
             !dead
         });
         if self.kind != CallKind::Private {
+            if self.join_by.is_some_and(|at| now > at) {
+                self.end_status = Some("could not join");
+                self.ended = true;
+            }
             return;
         }
         let elapsed = now.duration_since(self.clock0);
@@ -1004,20 +1100,17 @@ thread_local! {
 pub fn spawn_session(cfg: SessionConfig) -> SessionHandle {
     let (tx, rx) = std::sync::mpsc::channel::<SessionCmd>();
     let ui = Arc::new(UiState::new(cfg.call_id, cfg.kind));
-    // TURN credential fetch off the call thread; the result comes back on
-    // the command channel.
-    if let Some(rt) = cfg.rt.clone() {
-        let net = cfg.net.clone();
-        let tx_fetch = tx.clone();
-        rt.spawn(async move {
-            let res = net.net.turn_info().await;
-            let _ = tx_fetch.send(SessionCmd::Turn(res));
-        });
+    ui.muted.store(cfg.muted, Ordering::Relaxed);
+    // TURN credential fetches happen off the call thread, for as long as it
+    // holds the receiver.
+    let (turn_tx, turn_rx) = tokio::sync::mpsc::channel(1);
+    if let Some(rt) = &cfg.rt {
+        rt.spawn(fetch_turn(cfg.net.clone(), turn_tx));
     }
     let ui_thread = ui.clone();
     let spawned = std::thread::Builder::new()
         .name("bysyc-call".to_string())
-        .spawn(move || run(cfg, rx, ui_thread));
+        .spawn(move || run(cfg, rx, turn_rx, ui_thread));
     if spawned.is_err() {
         // No thread to raise the flag via the drop guard: publish the end
         // here so the overlay tears the entry down instead of showing a
@@ -1026,6 +1119,44 @@ pub fn spawn_session(cfg: SessionConfig) -> SessionHandle {
         ui.finished.store(true, Ordering::Relaxed);
     }
     SessionHandle { cmd: tx, ui }
+}
+
+/// Fetch TURN credentials now and again before they expire, until the
+/// session is gone.
+async fn fetch_turn(net: NetHandle, tx: tokio::sync::mpsc::Sender<Result<TurnInfo, String>>) {
+    let mut retry = Duration::from_secs(30);
+    loop {
+        let res = tokio::time::timeout(Duration::from_secs(10), net.net.turn_info())
+            .await
+            .unwrap_or_else(|_| Err("timed out".into()));
+        let next = match &res {
+            Ok(info) => {
+                retry = Duration::from_secs(30);
+                refetch_in(&info.username, crate::state::now_ms())
+            }
+            Err(_) => {
+                retry = (retry * 2).min(TURN_REFETCH);
+                retry / 2
+            }
+        };
+        if tx.send(res).await.is_err() {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(next) => {}
+            _ = tx.closed() => return,
+        }
+    }
+}
+
+fn refetch_in(username: &str, now_ms: i64) -> Duration {
+    let now = Duration::from_millis(now_ms.max(0) as u64);
+    match credentials_expiry(username) {
+        Some(expiry) => expiry
+            .saturating_sub(now + TURN_EXPIRY_MARGIN)
+            .clamp(TURN_EXPIRY_MARGIN / 2, TURN_REFETCH),
+        None => TURN_REFETCH,
+    }
 }
 
 /// Sets [`UiState::finished`] when dropped, so that every exit from `run`
@@ -1037,13 +1168,6 @@ impl Drop for FinishOnDrop {
     fn drop(&mut self) {
         self.0.finished.store(true, Ordering::Relaxed);
     }
-}
-
-fn send_signal(net: &NetHandle, call_id: i64, to: i64, kind: CallSignalKind) {
-    let _ = net.out.try_send(WsClientMsg {
-        id: next_msg_id(),
-        body: WsClientBody::CallSignal { call_id, to, kind },
-    });
 }
 
 /// Local ips without a NIC-enumeration crate: the UDP-connect trick plus
@@ -1088,7 +1212,12 @@ fn send_datagram(
     }
 }
 
-fn run(cfg: SessionConfig, rx: std::sync::mpsc::Receiver<SessionCmd>, ui: Arc<UiState>) {
+fn run(
+    cfg: SessionConfig,
+    rx: std::sync::mpsc::Receiver<SessionCmd>,
+    mut turn_rx: tokio::sync::mpsc::Receiver<Result<TurnInfo, String>>,
+    ui: Arc<UiState>,
+) {
     // Publishes `finished` on every exit path below (including this
     // function's early returns and any panic unwind). Declared first so it
     // is dropped LAST: the socket, audio streams, and core release before
@@ -1128,6 +1257,9 @@ fn run(cfg: SessionConfig, rx: std::sync::mpsc::Receiver<SessionCmd>, ui: Arc<Ui
     };
 
     let mut core = SessionCore::new(cfg.me_id, cfg.kind, Instant::now());
+    if cfg.rejoin {
+        core.offer_to_all();
+    }
     let mut signals: Vec<OutSignal> = Vec::new();
     {
         let mut out = Vec::new();
@@ -1146,8 +1278,7 @@ fn run(cfg: SessionConfig, rx: std::sync::mpsc::Receiver<SessionCmd>, ui: Arc<Ui
             }
         }
     }
-    flush_signals(&cfg.net, cfg.call_id, &signals);
-    signals.clear();
+    flush_signals(&cfg, &mut signals);
 
     let mut turn: Option<TurnClient> = None;
     let mut next_pump = Instant::now();
@@ -1170,7 +1301,6 @@ fn run(cfg: SessionConfig, rx: std::sync::mpsc::Receiver<SessionCmd>, ui: Arc<Ui
 
         // --- commands ---
         let mut leave = false;
-        let mut turn_result = None;
         let mut channel_dead = false;
         loop {
             match rx.try_recv() {
@@ -1179,13 +1309,16 @@ fn run(cfg: SessionConfig, rx: std::sync::mpsc::Receiver<SessionCmd>, ui: Arc<Ui
                     core.handle_signal(from, kind, &mut out);
                     signals.extend(out);
                 }
+                Ok(SessionCmd::UnsealedHangup { from }) => {
+                    core.handle_unsealed_hangup(from, &mut signals);
+                }
                 Ok(SessionCmd::Roster(participants)) => {
                     let mut out = Vec::new();
                     core.apply_roster(&participants, &mut out);
                     signals.extend(out);
                 }
-                Ok(SessionCmd::Turn(res)) => turn_result = Some(res),
                 Ok(SessionCmd::Leave) => leave = true,
+                Ok(SessionCmd::Abandon) => return,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     channel_dead = true;
@@ -1195,8 +1328,12 @@ fn run(cfg: SessionConfig, rx: std::sync::mpsc::Receiver<SessionCmd>, ui: Arc<Ui
         }
 
         // --- TURN lifecycle ---
-        if let Some(res) = turn_result.take() {
-            turn = init_turn(res, &socket, &ui);
+        if let Ok(res) = turn_rx.try_recv() {
+            match (&mut turn, res) {
+                (Some(t), Ok(info)) => t.update_credentials(info.username, info.credential),
+                (Some(_), Err(_)) => {} // the allocation we have goes on
+                (None, res) => turn = init_turn(res, &socket, &ui),
+            }
         }
 
         if leave || channel_dead || core.ended() {
@@ -1230,7 +1367,8 @@ fn run(cfg: SessionConfig, rx: std::sync::mpsc::Receiver<SessionCmd>, ui: Arc<Ui
                 // `turn` ends: the send sink below re-borrows `turn`
                 // per datagram.
                 let unwrapped = t.handle_input(data).map(|p| (p.from, p.payload));
-                let allocated = t.ready() && core.relay_addr().is_none();
+                // The first allocation, or a new one replacing it.
+                let allocated = t.ready() && core.relay_addr() != t.relay_addr();
                 let (relay, mapped) = if allocated {
                     (t.relay_addr(), t.mapped_addr())
                 } else {
@@ -1319,8 +1457,7 @@ fn run(cfg: SessionConfig, rx: std::sync::mpsc::Receiver<SessionCmd>, ui: Arc<Ui
             let _ = core.take_dropped_sinks();
         }
 
-        flush_signals(&cfg.net, cfg.call_id, &signals);
-        signals.clear();
+        flush_signals(&cfg, &mut signals);
         // Roster rebuilds clone every username and the status line is a
         // fresh String; the overlay only repaints every UI_REFRESH, so
         // gate the whole refresh on the same cadence.
@@ -1339,7 +1476,7 @@ fn run(cfg: SessionConfig, rx: std::sync::mpsc::Receiver<SessionCmd>, ui: Arc<Ui
     // Graceful teardown: hangup signals to everyone, stop audio.
     let mut out = Vec::new();
     core.shutdown(&mut out);
-    flush_signals(&cfg.net, cfg.call_id, &out);
+    flush_signals(&cfg, &mut out);
     drop(audio);
     ui.set_status(core.end_status.unwrap_or("call ended"));
 }
@@ -1411,9 +1548,9 @@ fn refresh_ui(
     *last_key = Some(key);
 }
 
-fn flush_signals(net: &NetHandle, call_id: i64, signals: &[OutSignal]) {
-    for s in signals {
-        send_signal(net, call_id, s.to, s.kind.clone());
+fn flush_signals(cfg: &SessionConfig, signals: &mut Vec<OutSignal>) {
+    for s in signals.drain(..) {
+        cfg.signals.send(cfg.call_id, s.to, s.kind);
     }
 }
 
@@ -1428,6 +1565,9 @@ fn init_turn(
             let host_port = url
                 .trim_start_matches("turn:")
                 .trim_start_matches("turns:")
+                .split('?') // "…?transport=udp", which is all we speak
+                .next()
+                .unwrap_or_default()
                 .to_string();
             let addr = resolve_turn_addr(&host_port)?;
             let mut client = TurnClient::new(addr, info.username, info.credential);
@@ -1729,6 +1869,22 @@ mod tests {
         assert!(core.ended());
     }
 
+    /// Both press "Call" before either offer arrives, whoever is quicker.
+    #[test]
+    fn calling_each_other_at_once_connects() {
+        for (id_a, id_b) in [(1, 2), (2, 1)] {
+            let (a, b) = (account(id_a, "a"), account(id_b, "b"));
+            let mut p = Pair::new(id_a, id_b);
+            p.a.start_private(&b, true, &mut p.pending_ab);
+            p.b.start_private(&a, true, &mut p.pending_ba);
+            p.connect();
+            let late = p.t0 + NO_ANSWER_TIMEOUT + Duration::from_secs(5);
+            p.a.drive(late, &mut |_, _, _| {});
+            p.b.drive(late, &mut |_, _, _| {});
+            assert!(!p.a.ended() && !p.b.ended());
+        }
+    }
+
     #[test]
     fn lower_id_offer_wins_glare() {
         // Both sides somehow offered; the lower id's offer must survive and
@@ -1843,6 +1999,49 @@ mod tests {
         );
     }
 
+    /// An offer as `from` would send it in a voice channel.
+    fn channel_offer(from: i64, to: i64) -> String {
+        let mut core = SessionCore::new(from, CallKind::Channel, Instant::now());
+        core.set_local(&["127.0.0.1:45002".parse().unwrap()], &mut Vec::new());
+        core.offer_to_all();
+        let mut out = Vec::new();
+        core.apply_roster(&[account(from, "x"), account(to, "y")], &mut out);
+        out.into_iter()
+            .find_map(|s| match s.kind {
+                CallSignalKind::Offer { sdp } => Some(sdp),
+                _ => None,
+            })
+            .expect("an offer")
+    }
+
+    #[test]
+    fn someone_can_take_a_place_in_a_full_call() {
+        let me = 30;
+        let list = |ids: &[i64]| ids.iter().map(|&id| account(id, "p")).collect::<Vec<_>>();
+        let mut core = SessionCore::new(me, CallKind::Channel, Instant::now());
+        core.set_local(&["127.0.0.1:45001".parse().unwrap()], &mut Vec::new());
+        core.apply_roster(&list(&[me, 1, 2, 3, 4, 5]), &mut Vec::new());
+        assert_eq!(core.peer_count(), MAX_PARTICIPANTS - 1);
+
+        // 5 leaves and 6 joins; one list tells both.
+        let mut out = Vec::new();
+        core.apply_roster(&list(&[me, 1, 2, 3, 4, 6]), &mut out);
+        let peers: Vec<i64> = core.peers.iter().map(|p| p.account.id).collect();
+        assert_eq!(peers, [1, 2, 3, 4, 6]);
+
+        // A list beyond the limit: the offer waits for room, and nobody
+        // else's connection takes it.
+        core.apply_roster(&list(&[me, 1, 2, 3, 4, 6, 7]), &mut out);
+        out.clear();
+        let sdp = channel_offer(7, me);
+        core.handle_signal(7, CallSignalKind::Offer { sdp }, &mut out);
+        assert!(out.is_empty());
+        core.apply_roster(&list(&[me, 1, 2, 3, 4, 7]), &mut out);
+        let answered = |s: &OutSignal| matches!(s.kind, CallSignalKind::Answer { .. });
+        let answers: Vec<i64> = out.iter().filter(|s| answered(s)).map(|s| s.to).collect();
+        assert_eq!(answers, [7]);
+    }
+
     #[test]
     fn deferred_offer_accepted_when_roster_arrives() {
         let t0 = Instant::now();
@@ -1930,5 +2129,187 @@ mod tests {
         ui_a.set_status("sentinel");
         refresh_ui(&p.a, &ui_a, true, true, &mut key_a);
         assert_eq!(status_of(&ui_a), "sentinel");
+    }
+
+    /// Change one digit of the certificate fingerprint in an SDP.
+    fn tamper(sdp: &str) -> String {
+        let at = sdp.find("a=fingerprint:sha-256 ").expect("fingerprint") + 22;
+        let digit = if &sdp[at..=at] == "0" { "1" } else { "0" };
+        format!("{}{digit}{}", &sdp[..at], &sdp[at + 1..])
+    }
+
+    /// The fingerprint in the (sealed) SDP is what the DTLS handshake is
+    /// held to: whoever answers with another certificate is cut off.
+    #[test]
+    fn a_wrong_dtls_fingerprint_never_connects() {
+        let (me_a, me_b) = (account(1, "alice"), account(2, "bob"));
+        let mut p = Pair::new(me_a.id, me_b.id);
+        p.begin_private(&me_a, &me_b);
+        for s in &mut p.pending_ab {
+            if let CallSignalKind::Offer { sdp } = &mut s.kind {
+                *sdp = tamper(sdp);
+            }
+        }
+        for _ in 0..3000 {
+            p.round();
+            assert!(!p.b.is_connected_to(me_a.id));
+        }
+        assert_eq!(p.b.peer_count(), 0, "the connection was dropped");
+
+        // The answering side's certificate is checked just the same.
+        let mut p = Pair::new(me_a.id, me_b.id);
+        p.begin_private(&me_a, &me_b);
+        let mut answers = Vec::new();
+        for s in std::mem::take(&mut p.pending_ab) {
+            p.b.handle_signal(me_a.id, s.kind, &mut answers);
+        }
+        let mut tampered = 0;
+        for s in answers {
+            let kind = match s.kind {
+                CallSignalKind::Answer { sdp } => {
+                    tampered += 1;
+                    CallSignalKind::Answer { sdp: tamper(&sdp) }
+                }
+                other => other,
+            };
+            p.a.handle_signal(me_b.id, kind, &mut Vec::new());
+        }
+        assert_eq!(tampered, 1);
+        for _ in 0..3000 {
+            p.round();
+            assert!(!p.a.is_connected_to(me_b.id));
+        }
+        assert_eq!(p.a.peer_count(), 0);
+    }
+
+    #[test]
+    fn candidates_ahead_of_the_offer_are_kept() {
+        let (me_a, me_b) = (account(1, "alice"), account(2, "bob"));
+        let mut p = Pair::new(me_a.id, me_b.id);
+        p.begin_private(&me_a, &me_b);
+        // Worst order: every candidate first, the offer last.
+        p.pending_ab
+            .sort_by_key(|s| matches!(s.kind, CallSignalKind::Offer { .. }));
+        assert!(p.pending_ab.len() > 1);
+        // B must reach A through them: A never hears a candidate of B.
+        p.pending_ba.clear();
+        p.connect();
+    }
+
+    #[test]
+    fn candidates_of_a_participant_not_listed_yet_are_kept_within_bounds() {
+        let mut core = SessionCore::new(30, CallKind::Channel, Instant::now());
+        core.set_local(&["127.0.0.1:45002".parse().unwrap()], &mut Vec::new());
+        let candidate = |n: usize| CallSignalKind::Candidate {
+            candidate: format!("candidate:1 1 udp 1 127.0.0.1 {} typ host", 1000 + n),
+            mid: None,
+        };
+        for n in 0..MAX_EARLY_CANDIDATES + 5 {
+            core.handle_signal(10, candidate(n), &mut Vec::new());
+        }
+        assert_eq!(core.early_candidates.len(), MAX_EARLY_CANDIDATES);
+        core.apply_roster(&[account(10, "a"), account(30, "c")], &mut Vec::new());
+        assert!(core.early_candidates.is_empty());
+        assert_eq!(core.peers[0].remote_candidates.len(), MAX_EARLY_CANDIDATES);
+        core.handle_signal(10, candidate(99), &mut Vec::new());
+        assert_eq!(core.peers[0].remote_candidates.len(), MAX_EARLY_CANDIDATES);
+    }
+
+    #[test]
+    fn an_unsealed_hangup_only_ends_a_call_that_is_not_connected() {
+        let (me_a, me_b) = (account(1, "alice"), account(2, "bob"));
+        let mut p = Pair::new(me_a.id, me_b.id);
+        p.begin_private(&me_a, &me_b);
+        p.connect();
+        p.a.handle_unsealed_hangup(me_b.id, &mut Vec::new());
+        assert!(!p.a.ended() && p.a.is_connected_to(me_b.id));
+
+        let mut p = Pair::new(me_a.id, me_b.id);
+        p.begin_private(&me_a, &me_b);
+        p.a.handle_unsealed_hangup(me_b.id, &mut Vec::new());
+        assert!(p.a.ended(), "still ringing");
+    }
+
+    /// One side lost its session (gateway reconnect, restart) and offers
+    /// again; the other still holds the old connection.
+    #[test]
+    fn a_peer_that_starts_over_connects_again() {
+        for (id_a, id_b) in [(1, 2), (2, 1)] {
+            let (me_a, me_b) = (account(id_a, "alice"), account(id_b, "bob"));
+            let mut p = Pair::new(id_a, id_b);
+            for core in [&mut p.a, &mut p.b] {
+                core.kind = CallKind::Channel;
+            }
+            let roster = [me_a.clone(), me_b.clone()];
+            p.a.apply_roster(&roster, &mut p.pending_ab);
+            p.b.apply_roster(&roster, &mut p.pending_ba);
+            p.connect();
+
+            let mut again = SessionCore::new(id_a, CallKind::Channel, p.now(p.step));
+            again.offer_to_all();
+            again.set_local(&[p.addr_a], &mut Vec::new());
+            again.apply_roster(&roster, &mut p.pending_ab);
+            p.a = again;
+            p.b.take_dropped_sinks();
+            p.round();
+            assert_eq!(p.b.take_dropped_sinks().len(), 1, "b let go of the old one");
+            p.connect();
+        }
+    }
+
+    #[test]
+    fn a_roster_from_before_we_joined_does_not_end_the_call() {
+        let t0 = Instant::now();
+        let others = [account(20, "b")];
+        let mut core = SessionCore::new(10, CallKind::Channel, t0);
+        core.set_local(&["127.0.0.1:42002".parse().unwrap()], &mut Vec::new());
+        core.apply_roster(&others, &mut Vec::new());
+        assert!(!core.ended());
+        assert_eq!(core.peer_count(), 0);
+        core.apply_roster(&[account(10, "a"), account(20, "b")], &mut Vec::new());
+        assert_eq!(core.peer_count(), 1);
+        core.apply_roster(&others, &mut Vec::new());
+        assert!(core.ended(), "now it means we are out");
+
+        // Never listed at all: give up instead of waiting forever.
+        let mut core = SessionCore::new(10, CallKind::Channel, t0);
+        core.drive(t0 + JOIN_GRACE, &mut |_, _, _| {});
+        assert!(!core.ended());
+        core.drive(
+            t0 + JOIN_GRACE + Duration::from_millis(1),
+            &mut |_, _, _| {},
+        );
+        assert!(core.ended());
+        assert_eq!(core.end_status, Some("could not join"));
+    }
+
+    /// Audio stops while ICE looks for another path and resumes on it, but
+    /// never before the DTLS handshake.
+    #[test]
+    fn audio_resumes_after_an_ice_interruption() {
+        let (me_a, me_b) = (account(1, "alice"), account(2, "bob"));
+        let mut p = Pair::new(me_a.id, me_b.id);
+        p.begin_private(&me_a, &me_b);
+        let now = p.t0;
+        let ice = |core: &mut SessionCore, state| {
+            let peer = &mut core.peers[0];
+            SessionCore::handle_event(peer, now, Event::IceConnectionStateChange(state));
+            peer.connected
+        };
+        assert!(!ice(&mut p.a, IceConnectionState::Connected));
+        p.connect();
+        assert!(!ice(&mut p.a, IceConnectionState::Disconnected));
+        assert!(ice(&mut p.a, IceConnectionState::Connected));
+    }
+
+    #[test]
+    fn turn_credentials_are_fetched_again_before_they_expire() {
+        let now_ms = 1_000_000_000_000;
+        let at = |secs: i64| refetch_in(&format!("{}:7", 1_000_000_000 + secs), now_ms);
+        assert_eq!(at(3600), TURN_REFETCH);
+        assert_eq!(at(300), Duration::from_secs(240));
+        assert_eq!(at(10), Duration::from_secs(30), "never a busy loop");
+        assert_eq!(at(-10), Duration::from_secs(30));
+        assert_eq!(refetch_in("bysyc", now_ms), TURN_REFETCH);
     }
 }

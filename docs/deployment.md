@@ -286,6 +286,21 @@ psql -U bysyc`. SeaweedFS no longer preallocates 1 GB per volume file. Files it
 allocated earlier keep their size; to reclaim it, back up and restore into a
 new volume.
 
+## Stopping and restarting
+
+`docker compose stop`, `restart` and an upgrade end the server in order: it
+closes the clients' connections and takes everybody out of their Calls, within 8
+seconds. That fits the 10 seconds Docker waits before it kills a container; keep
+`stop_grace_period` above 8 seconds if you set it. Clients reconnect on their
+own.
+
+After a crash or a `kill -9`, participants of a Call who don't come back
+disappear from it about two minutes later.
+
+The addresses each account signed in from are kept in Redis with the sessions.
+Losing the Redis data, e.g. with `docker compose down`, signs everybody out and
+forgets those addresses as well.
+
 ## Rotating secrets
 
 Blank the ones to replace in `.env` (`REDIS_PASSWORD=`), then:
@@ -328,7 +343,12 @@ on the edge first.
 - **In-app login rate limit** — `/auth/login` and `/auth/register` are
   per-IP rate-limited (default 5 req/min/IP via `AUTH_RATE_PER_MIN`; exceeding
   returns `429`). Raise it only if legitimate users get throttled. Sign-ins are
-  also limited per username, whatever address they come from.
+  also limited per username, whatever address they come from; addresses an
+  account signed in from before are exempt. [api.md](api.md#auth-model) has the
+  exact guarantees.
+- **Limits on unsent uploads**: an account can have 50 attachments, and 10 times
+  `ATTACHMENT_MAX_MB`, waiting to be sent. What isn't sent within 24 hours is
+  deleted.
 - **Hashed session tokens**: a copy of the Redis data cannot be used to sign in.
 - **Per-account TURN credentials**, valid for 12 hours and limited to 8
   concurrent allocations each. The relay refuses private, loopback, link-local

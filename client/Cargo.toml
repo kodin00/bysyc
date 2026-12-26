@@ -46,5 +46,6 @@ testcontainers-modules = { version = "0.15", features = ["postgres", "redis"] }
 # Direct registration-invite inserts against state.pg (the hermetic test mints
 # its own codes instead of shelling out to the server binary).
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
-# axum::serve hosts the in-process router on an ephemeral port.
-axum = "0.8"
+# axum::serve hosts the in-process router on an ephemeral port; ws is for the
+# stub Instance of the unit tests (client/src/testing.rs).
+axum = { version = "0.8", features = ["ws"] }

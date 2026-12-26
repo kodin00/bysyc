@@ -54,13 +54,20 @@ pub(crate) fn check_key(key: &str) -> ApiResult<()> {
 /// A new identity key takes the old one's one-time keys with it: nobody can
 /// use them any more, and a peer that claimed one would build a session the
 /// account cannot open. Re-uploading the current key changes nothing.
+///
+/// Like [`upload_otk`], refused to a device that has since been replaced: the
+/// session is checked under the account's lock, so a newer device's key is
+/// never overwritten by the older one's.
 async fn put_identity(
     State(state): State<AppState>,
-    Authed(me): Authed,
+    session: Session,
     Json(req): Json<PutIdentityRequest>,
 ) -> ApiResult<StatusCode> {
+    let me = session.account_id;
     check_key(&req.identity_key)?;
     let mut tx = state.pg.begin().await?;
+    lock_account(&mut tx, me).await?;
+    session::validate_id(&state.redis, &session.id).await?;
     let changed = sqlx::query(
         "UPDATE accounts SET identity_key = $1 \
          WHERE id = $2 AND identity_key IS DISTINCT FROM $1",
@@ -87,6 +94,18 @@ async fn put_identity(
         tracing::warn!(me, "identity-key upload cache refresh failed: {e}");
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Serialize changes to what `account_id` owns until the transaction ends.
+pub(crate) async fn lock_account(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: i64,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(account_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// `GET /keys/otk` — how many of the caller's one-time keys are unclaimed.
@@ -140,10 +159,7 @@ async fn upload_otk(
     let (key_ids, pubkeys): (Vec<&str>, Vec<&str>) = pairs.into_iter().unzip();
 
     let mut tx = state.pg.begin().await?;
-    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(me)
-        .execute(&mut *tx)
-        .await?;
+    lock_account(&mut tx, me).await?;
     // A device that has since been replaced by a newer sign-in must not add
     // keys of its own identity to the new device's pool. Checked under the
     // lock: a sign-in after this point can only change the identity once we

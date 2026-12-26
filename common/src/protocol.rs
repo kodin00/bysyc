@@ -850,6 +850,12 @@ pub enum WsServerBody {
         /// The Guild, channels included.
         guild: GuildInfo,
     },
+    /// A DM with the caller was opened, by either side. Sent to both, before
+    /// anything that happens in the DM; may repeat for one already known.
+    DmOpened {
+        /// The DM, with the peer as seen by the receiver.
+        dm: DmChannel,
+    },
     /// A Channel was created in a Guild the caller can see.
     ChannelCreated {
         /// Guild that gained the Channel.

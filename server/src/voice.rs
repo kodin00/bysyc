@@ -5,14 +5,17 @@
 //!
 //! - [`join`] adds the row under a lock on the channel, so the
 //!   6-participant cap holds however many join at once, and returns the
-//!   participants (the gateway separately pushes them to the joiner
-//!   directly).
+//!   participants.
 //! - [`leave`], [`leave_all`], [`sweep_stale`] remove rows (no-op when
 //!   absent). A participation belongs to the gateway connection that joined
 //!   (`conn_id`), so a connection's teardown cannot end its successor's.
 //! - Every change is followed by [`publish_channel_snapshot`], including the
 //!   empty list when the last participant left — that empty list is the
 //!   clients' "Call ended" signal.
+//! - [`send_snapshots`] gives one account the current state of the voice
+//!   channels it can see: on connecting, when it gains channels, on joining.
+//! - [`sweep`] removes the participations of connections that ended without
+//!   cleaning up, i.e. with their server process.
 //! - [`relay_signal`] authorizes one signal:
 //!   * `call_id` is a **voice channel**: both `from` and `to` must be
 //!     current participants and still members of the guild, or
@@ -149,7 +152,7 @@ pub async fn join(
     .await?;
     tx.commit().await?;
 
-    publish_snapshot(state, channel_id).await
+    publish_snapshot(state, channel_id, None).await
 }
 
 /// Leave a voice channel and publish the updated VoiceState snapshot.
@@ -165,7 +168,7 @@ pub async fn leave(state: &AppState, channel_id: i64, account_id: i64) -> ApiRes
             .rows_affected();
 
     if deleted > 0 {
-        publish_snapshot(state, channel_id).await?;
+        publish_snapshot(state, channel_id, None).await?;
     }
     Ok(())
 }
@@ -200,6 +203,80 @@ pub(crate) async fn sweep_stale(state: &AppState, account_id: i64, conn_id: &str
     .await?;
     for channel_id in left {
         publish_channel_snapshot(state, channel_id).await;
+    }
+    Ok(())
+}
+
+/// Remove every participation whose connection is no longer its account's live
+/// one, going by the presence key the live connection holds and refreshes: it
+/// belongs to another connection, or expired after its server process died.
+///
+/// Several processes may sweep at once. A row is removed only while it still
+/// names the dead connection, so one that rejoined meanwhile stays.
+pub async fn sweep(state: &AppState) -> ApiResult<()> {
+    let rows: Vec<(i64, i64, String)> =
+        sqlx::query_as("SELECT channel_id, account_id, conn_id FROM voice_participants")
+            .fetch_all(&state.pg)
+            .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut live = redis::cmd("MGET");
+    for (_, account_id, _) in &rows {
+        live.arg(format!("presence:{account_id}"));
+    }
+    let live: Vec<Option<String>> = live.query_async(&mut state.redis.clone()).await?;
+
+    let mut changed = std::collections::BTreeSet::new();
+    for ((channel_id, account_id, conn_id), live) in rows.into_iter().zip(live) {
+        if live.as_deref() == Some(conn_id.as_str()) {
+            continue;
+        }
+        let removed = sqlx::query(
+            "DELETE FROM voice_participants \
+             WHERE channel_id = $1 AND account_id = $2 AND conn_id = $3",
+        )
+        .bind(channel_id)
+        .bind(account_id)
+        .bind(&conn_id)
+        .execute(&state.pg)
+        .await?
+        .rows_affected();
+        if removed > 0 {
+            tracing::info!(channel_id, account_id, "removed a stale call participation");
+            changed.insert(channel_id);
+        }
+    }
+    for channel_id in changed {
+        publish_channel_snapshot(state, channel_id).await;
+    }
+    Ok(())
+}
+
+/// Send `account_id` the state of the voice channels it can see: of those in
+/// `channels`, or of every occupied one.
+///
+/// The snapshots go through Redis like all others, so the account's connection
+/// gets them in order with the changes before and after.
+pub(crate) async fn send_snapshots(
+    state: &AppState,
+    account_id: i64,
+    channels: Option<&[i64]>,
+) -> ApiResult<()> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT c.id FROM channels c \
+         JOIN guild_members m ON m.guild_id = c.guild_id AND m.account_id = $1 \
+         WHERE c.kind = 'voice' AND CASE WHEN $2::bigint[] IS NULL \
+             THEN EXISTS (SELECT 1 FROM voice_participants p WHERE p.channel_id = c.id) \
+             ELSE c.id = ANY($2) END \
+         ORDER BY c.id",
+    )
+    .bind(account_id)
+    .bind(channels)
+    .fetch_all(&state.pg)
+    .await?;
+    for channel_id in ids {
+        publish_snapshot(state, channel_id, Some(account_id)).await?;
     }
     Ok(())
 }
@@ -308,34 +385,42 @@ where
 }
 
 /// Read the current participants of `channel_id`, publish them to the channel
-/// topic and return them. Read and publish happen under the channel's lock,
-/// so snapshots go out in the order they were taken and the last one a client
-/// receives is the current one.
+/// topic (or to account `to` alone) and return them. Read and publish happen
+/// under the channel's lock, so snapshots go out in the order they were taken
+/// and the last one a client receives is the current one.
 ///
 /// The publish is best-effort: online subscribers rely on it, but a Redis
 /// hiccup degrades to the next snapshot, never a failed request. A channel
 /// deleted in the meantime has no participants and nobody to tell.
-async fn publish_snapshot(state: &AppState, channel_id: i64) -> ApiResult<Vec<AccountBrief>> {
+async fn publish_snapshot(
+    state: &AppState,
+    channel_id: i64,
+    to: Option<i64>,
+) -> ApiResult<Vec<AccountBrief>> {
     let mut tx = state.pg.begin().await?;
-    let exists: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM channels WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(channel_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    // Snapshots for single accounts need no order among themselves, only
+    // towards the channel-wide ones.
+    let lock = match to {
+        None => "SELECT id FROM channels WHERE id = $1 FOR NO KEY UPDATE",
+        Some(_) => "SELECT id FROM channels WHERE id = $1 FOR SHARE",
+    };
+    let exists: Option<i64> = sqlx::query_scalar(lock)
+        .bind(channel_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     if exists.is_none() {
         return Ok(Vec::new());
     }
     let briefs = participants(state, channel_id, &mut *tx).await?;
-    if let Err(e) = events::publish_to_channel(
-        &state.redis_events,
+    let body = WsServerBody::VoiceState {
         channel_id,
-        WsServerBody::VoiceState {
-            channel_id,
-            participants: briefs.clone(),
-        },
-    )
-    .await
-    {
+        participants: briefs.clone(),
+    };
+    let published = match to {
+        None => events::publish_to_channel(&state.redis_events, channel_id, body).await,
+        Some(account_id) => events::publish_to_account(&state.redis_events, account_id, body).await,
+    };
+    if let Err(e) = published {
         tracing::warn!(channel_id, "voice state publish failed: {e}");
     }
     tx.commit().await?;
@@ -345,7 +430,7 @@ async fn publish_snapshot(state: &AppState, channel_id: i64) -> ApiResult<Vec<Ac
 /// [`publish_snapshot`] after a change that already happened and won't fail
 /// over it.
 pub(crate) async fn publish_channel_snapshot(state: &AppState, channel_id: i64) {
-    if let Err(e) = publish_snapshot(state, channel_id).await {
+    if let Err(e) = publish_snapshot(state, channel_id, None).await {
         tracing::warn!(channel_id, "voice snapshot failed: {}", e.message);
     }
 }
